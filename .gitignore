@@ -1,0 +1,13 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/phpfmt
+*.vsix
+/vscode/build/
+# Local sample files
+/*.php

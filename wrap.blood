@@ -1,0 +1,517 @@
+namespace phpfmt
+
+// Finds places to break lines that are longer than LIMIT. Each round breaks every
+// long line at its outermost sensible points; layout then runs again.
+
+pub fn format(src: str) -> str {
+    let crlf = src.contains("\r\n") && !src.replace("\r\n", "").contains("\n")
+    let toks = lex(if crlf { src.replace("\r\n", "\n") } else { src.clone() })
+    while true {
+        let info = analyze(toks)
+        let page = layout(toks, info)
+        let changed = false
+        let k = page.longs.len()
+        // From the end, so that inserted tokens do not move the lines still to do.
+        while k > 0 {
+            k = k - 1
+            if break_line(mut toks, info, page, page.longs[k]) { changed = true }
+        }
+        if !changed {
+            let text = page.out.to_str() ?? src.clone()
+            return if crlf { text.replace("\n", "\r\n") } else { move text }
+        }
+    }
+    src.clone()
+}
+
+// Numbers of the lines that are still too long.
+pub fn long_lines(text: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let n: u64 = 0
+    for line in text.split("\n") {
+        n = n + 1
+        let bare = if line.ends_with("\r") { width(line) - 1 } else { width(line) }
+        if bare > LIMIT { found.push(n) }
+    }
+    found
+}
+
+fn try_break(mut toks: Vec<Tok>, l: Line, i: u64) -> bool {
+    if i <= l.a || i >= l.b || i + 1 >= toks.len() || starts_line(toks[i]) || toks[i].fixed { return false }
+    toks[i].brk = true
+    true
+}
+
+fn break_line(mut toks: Vec<Tok>, info: Vec<Info>, page: Page, l: Line) -> bool {
+    if l.a + 1 >= toks.len() { return false }
+    let first = toks[l.a].kind
+    let lang = toks[l.a].lang
+    let in_php = lang == .Php && first != .PhpEcho && (first != .PhpOpen || owns_line(toks, l.a))
+    if in_php {
+        if break_php(mut toks, info, page, l) { return true }
+        return break_html(mut toks, page, l)
+    }
+    if toks[l.a].host != .Html {
+        if break_code(mut toks, info, page, l, toks[l.a].host) { return true }
+        return break_php(mut toks, info, page, l)
+    }
+    if break_html(mut toks, page, l) { return true }
+    break_php(mut toks, info, page, l)
+}
+
+// ---- HTML ----
+
+// Whether a line can start at token `i` because a block-level tag begins or ends there.
+fn block_edge(toks: Vec<Tok>, i: u64) -> bool {
+    let t = toks[i]
+    let b = toks[i - 1]
+    if t.kind == .PhpClose || (t.lang == .Php && t.kind != .PhpOpen && t.kind != .PhpEcho) { return false }
+    if t.name == "select" && t.kind == .CloseTag || b.name == "select" && b.kind == .TagEnd { return true }
+    if (t.kind == .TagOpen || t.kind == .CloseTag) && is_block(t.name) { return true }
+    (b.kind == .TagEnd || b.kind == .CloseTag) && is_block(b.name)
+}
+
+fn break_html(mut toks: Vec<Tok>, page: Page, l: Line) -> bool {
+    // Block-level edges, outermost first.
+    let depth: i64 = 0
+    let best = NONE.to_i64()
+    for pass in 0..2 {
+        depth = 0
+        let done = false
+        for i in l.a..l.b {
+            let t = toks[i]
+            if i + 1 >= toks.len() { break }
+            // Content counts as one level deeper than its tags, on both edges.
+            let at = depth
+            if t.kind == .CloseTag { depth = depth - 1 }
+            let opens = t.kind == .TagEnd && t.text == ">" && !one_of(t.name, VOID)
+            if i > l.a && !page.in_tag[i] && block_edge(toks, i) {
+                if pass == 0 { best = std.num.min(best, at) } else if at == best && try_break(mut toks, l, i) { done = true }
+            }
+            if opens { depth = depth + 1 }
+        }
+        if done { return true }
+    }
+    // The last space in text that lets the line fit.
+    let fit = NONE
+    let over = NONE
+    for i in l.a + 1..l.b {
+        let t = toks[i]
+        if i + 1 >= toks.len() { break }
+        let host = t.host == .Html && (t.lang == .Html || t.kind == .PhpOpen || t.kind == .PhpEcho)
+        if host && !page.in_tag[i] && !t.sp.is_empty() && !starts_line(t) && !t.fixed {
+            if page.to[i - 1] <= LIMIT { fit = i } else if over == NONE { over = i }
+        }
+    }
+    if fit != NONE { return try_break(mut toks, l, fit) }
+    // One attribute on each line, in the tag that crosses the limit or the last one before that.
+    let start = l.a
+    for i in l.a..l.b {
+        if toks[i].kind == .TagOpen && page.from[i] <= LIMIT && has_attr(toks, i) { start = i }
+    }
+    let changed = false
+    let k = start
+    if page.in_tag[l.a] || toks[start].kind == .TagOpen {
+        k = k + 1
+        while k < l.b {
+            let t = toks[k]
+            let end = t.kind == .TagEnd
+            if end || (!t.sp.is_empty() && (t.kind == .Attr || t.kind == .PhpOpen || t.kind == .PhpEcho)) {
+                if try_break(mut toks, l, k) { changed = true }
+            }
+            if end { break }
+            k = k + 1
+        }
+    }
+    if changed { return true }
+    if over != NONE { return try_break(mut toks, l, over) }
+    false
+}
+
+fn has_attr(toks: Vec<Tok>, i: u64) -> bool {
+    i + 1 < toks.len() && toks[i + 1].kind != .TagEnd && !toks[i + 1].sp.is_empty()
+}
+
+// ---- Code ----
+
+// Breaks inside the PHP tags on a line: first the one that crosses the limit.
+fn break_php(mut toks: Vec<Tok>, info: Vec<Info>, page: Page, l: Line) -> bool {
+    for pass in 0..2 {
+        let i = l.a
+        while i < l.b {
+            if toks[i].lang != .Php {
+                i = i + 1
+                continue
+            }
+            let e = i
+            while e < l.b && toks[e].kind != .PhpClose { e = e + 1 }
+            let end = std.num.min(e + 1, l.b)
+            let crosses = page.to[end - 1] > LIMIT && page.from[i] <= LIMIT
+            if (pass == 0) == crosses {
+                if break_code(mut toks, info, page, Line { a: i, b: end, indent: l.indent }, .Php) { return true }
+            }
+            i = end
+        }
+    }
+    false
+}
+
+// Level of an operator: lower ones are broken first. 0 for other tokens.
+fn op_level(toks: Vec<Tok>, info: Vec<Info>, i: u64) -> u64 {
+    let word = word_at(toks, i)
+    if info[i].ternary { return 2 }
+    if one_of(word, "or xor and") && toks[i].lang == .Php { return 1 }
+    if word == "??" { return 3 }
+    if word == "||" { return 4 }
+    if word == "&&" { return 5 }
+    if !ends_operand(toks, info[i].prev) { return 0 }
+    if word == "+" || word == "-" || (word == "." && toks[i].lang == .Php) { return 6 }
+    0
+}
+
+fn weak_level(toks: Vec<Tok>, info: Vec<Info>, i: u64) -> bool {
+    let word = word_at(toks, i)
+    one_of(word, "= => += .= -= == === != !== < > <= >= <=> * / %") && ends_operand(toks, info[i].prev)
+}
+
+fn break_code(mut toks: Vec<Tok>, info: Vec<Info>, page: Page, l: Line, lang: Lang) -> bool {
+    if lang == .Css { return break_css(mut toks, info, page, l) }
+    // The tokens to work on, and how deep each is; brackets count as outside themselves.
+    let at: Vec<u64> = []
+    let deep: Vec<i64> = []
+    let depth: i64 = 0
+    let low: i64 = NONE.to_i64()
+    for i in l.a..l.b {
+        if toks[i].lang != lang || !is_code(toks[i]) { continue }
+        let role = info[i].role
+        if role == .Close { depth = depth - 1 }
+        low = std.num.min(low, depth)
+        at.push(i)
+        deep.push(depth)
+        if role == .OpenCode || role == .OpenSwitch || role == .OpenList { depth = depth + 1 }
+    }
+    if at.is_empty() { return move_comment(mut toks, info, l, lang) }
+    let changed = false
+    let n = at.len()
+    // Tokens added to later lines have moved the brackets there: leave this line for the next round.
+    if toks.len() != info.len() {
+        for i in at { if info[i].mate != NONE && info[i].mate >= l.b { return true } }
+    }
+    // Brackets that close what an earlier line opened go on a line of their own.
+    for k in 1..n {
+        let m = info[at[k]].mate
+        if info[at[k]].role != .Close || m == NONE || m >= l.a { continue }
+        if info[m].role == .OpenList && !starts_line(toks[m + 1]) { continue }
+        if info[at[k - 1]].role == .Close && toks[at[k]].sp.is_empty() { continue }
+        if try_break(mut toks, l, at[k]) { return true }
+    }
+    // Statements and blocks.
+    for k in 0..n {
+        if deep[k] != low { continue }
+        let i = at[k]
+        let word = word_at(toks, i)
+        let block = info[i].role == .OpenCode || info[i].role == .OpenSwitch
+        if block && info[i].mate != i + 1 && k + 1 < n {
+            if try_break(mut toks, l, at[k + 1]) {
+                changed = true
+                if info[i].mate != NONE { toks[info[i].mate].brk = true }
+            }
+        }
+        if word == ";" && k + 1 < n && try_break(mut toks, l, at[k + 1]) { changed = true }
+        if word == "}" && k + 1 < n && info[i].mate != NONE && info[info[i].mate].role != .OpenList {
+            let next = toks[at[k + 1]]
+            if (next.kind == .Ident || next.kind == .Var) && !one_of(next.name, "else elseif catch finally while from as in of instanceof and or xor") {
+                if try_break(mut toks, l, at[k + 1]) { changed = true }
+            }
+        }
+    }
+    if changed || move_comment(mut toks, info, l, lang) { return true }
+    // Lists.
+    for k in 0..n {
+        if deep[k] == low && word_at(toks, at[k]) == "," && k + 1 < n && try_break(mut toks, l, at[k + 1]) { changed = true }
+    }
+    if changed { return true }
+    // Operators before a `=>` belong to a key or a condition: leave those whole.
+    let from: u64 = 0
+    for k in 0..n {
+        if deep[k] == low && word_at(toks, at[k]) == "=>" && k + 1 < n { from = k }
+    }
+    // The loosest operators.
+    let level = NONE
+    let asked = false
+    for k in from..n {
+        let v = op_level(toks, info, at[k])
+        if deep[k] == low && v > 0 { level = std.num.min(level, v) }
+    }
+    if level != NONE {
+        for k in from..n {
+            if deep[k] != low { continue }
+            let i = at[k]
+            let hit = op_level(toks, info, i) == level
+            if hit && info[i].ternary { asked = true }
+            let colon = level == 2 && asked && word_at(toks, i) == ":" && word_at(toks, info[i].prev) != "?"
+            if !hit && !colon { continue }
+            if colon { asked = false }
+            // JavaScript needs the operator before the newline; for PHP this is a matter of taste.
+            let after = lang == .Js || word_at(toks, i) == "."
+            if after {
+                if k + 1 < n && try_break(mut toks, l, at[k + 1]) { changed = true }
+            } else if try_break(mut toks, l, i) {
+                changed = true
+            }
+        }
+    }
+    if changed { return true }
+    // A chain of calls.
+    let calls: Vec<u64> = []
+    for k in 0..n {
+        if deep[k] == low && one_of(word_at(toks, at[k]), if lang == .Php { "-> ?->" } else { ". ?." }) && k + 2 < n &&
+            word_at(toks, at[k + 2]) == "(" { calls.push(at[k]) }
+    }
+    if calls.len() > 1 {
+        for c in calls { if try_break(mut toks, l, c) { changed = true } }
+    }
+    if changed { return true }
+    // The widest bracket.
+    let wide: i64 = 0
+    let pick = NONE
+    for k in 0..n {
+        let i = at[k]
+        if deep[k] != low || info[i].role != .OpenList || info[i].mate == i + 1 || k + 1 >= n { continue }
+        if toks[i].text == "{" && lang == .Php && word_at(toks, info[i].prev) != ")" { continue }
+        let m = info[i].mate
+        let end = if m < l.b { page.to[m] } else { page.to[l.b - 1] }
+        let w = end - page.from[i]
+        // `$a['key']` reads badly when broken.
+        if toks[i].text == "[" && ends_operand(toks, info[i].prev) { w = 3 }
+        if w > wide {
+            wide = w
+            pick = k
+        }
+    }
+    let text = longest_string(toks, page, at, l)
+    let string_first = text != NONE && page.to[text] - page.from[text] > LIMIT - l.indent - 2 * STEP
+    if pick != NONE && (wide > 12 || !string_first) && wide > 3 {
+        let o = at[pick]
+        if try_break(mut toks, l, at[pick + 1]) {
+            for k in pick + 1..n {
+                if deep[k] == low && k > pick { break }
+                if deep[k] == low + 1 && one_of(word_at(toks, at[k]), ", ;") && k + 1 < n {
+                    let _ = try_break(mut toks, l, at[k + 1])
+                }
+            }
+            if info[o].mate != NONE && !starts_line(toks[info[o].mate]) { toks[info[o].mate].brk = true }
+            return true
+        }
+    }
+    if string_first && split_string(mut toks, info, page, l, text) { return true }
+    for k in from..n {
+        if deep[k] == low && weak_level(toks, info, at[k]) && k + 1 < n && try_break(mut toks, l, at[k + 1]) { return true }
+    }
+    if text != NONE && page.to[text] > LIMIT && split_string(mut toks, info, page, l, text) { return true }
+    if lang == .Js { return false }
+    // PHP allows a newline between any two tokens: take the last that helps.
+    let fit = NONE
+    for i in l.a + 1..l.b {
+        if toks[i].lang != .Php || starts_line(toks[i]) || toks[i - 1].kind == .PhpOpen || toks[i - 1].kind == .PhpEcho { continue }
+        if page.to[i - 1] <= LIMIT || fit == NONE { fit = i }
+    }
+    if fit == NONE { false } else { try_break(mut toks, l, fit) }
+}
+
+fn break_css(mut toks: Vec<Tok>, info: Vec<Info>, page: Page, l: Line) -> bool {
+    let changed = false
+    for i in l.a + 1..l.b {
+        if toks[i].lang != .Css || toks[i - 1].lang != .Css { continue }
+        if one_of(toks[i - 1].text, "{ ;") || toks[i].text == "}" {
+            if try_break(mut toks, l, i) { changed = true }
+        }
+    }
+    if changed { return true }
+    let fit = NONE
+    for i in l.a + 1..l.b {
+        if toks[i].lang != .Css || starts_line(toks[i]) { continue }
+        let comma = toks[i - 1].lang == .Css && toks[i - 1].text == ","
+        if (comma || !toks[i].sp.is_empty()) && (page.to[i - 1] <= LIMIT || fit == NONE) { fit = i }
+    }
+    if fit == NONE { false } else { try_break(mut toks, l, fit) }
+}
+
+// Puts a comment that ends a long line above that line.
+fn move_comment(mut toks: Vec<Tok>, info: Vec<Info>, l: Line, lang: Lang) -> bool {
+    let c = l.b
+    while c > l.a + 1 && !(toks[c - 1].kind == .LineComment && toks[c - 1].lang == lang) { c = c - 1 }
+    if c <= l.a + 1 { return false }
+    c = c - 1
+    if starts_line(toks[c]) { return false }
+    let before = toks[c - 1]
+    let plain = toks[l.a].lang == lang && toks[l.a].kind != .PhpOpen && toks[l.a].kind != .PhpEcho && starts_line(toks[l.a])
+    if !plain || one_of(before.text, "{ ( [ : ,") {
+        toks[c].brk = true
+        return true
+    }
+    let t = toks.remove(c) catch { std.NotFound => return false }
+    t.nl = toks[l.a].nl
+    t.sp = toks[l.a].sp.clone()
+    t.brk = toks[l.a].brk
+    t.out_ws = toks[l.a].out_ws
+    toks[l.a].nl = 1
+    toks[l.a].out_ws = false
+    toks.insert(l.a, move t) catch { std.NotFound => return false }
+    true
+}
+
+// ---- Strings ----
+
+fn longest_string(toks: Vec<Tok>, page: Page, at: Vec<u64>, l: Line) -> u64 {
+    let best = NONE
+    let size: i64 = 0
+    for i in at {
+        if toks[i].kind != .Str || i < l.a || toks[i].text.contains("\n") { continue }
+        let w = page.to[i] - page.from[i]
+        if w > size { size = w; best = i }
+    }
+    best
+}
+
+// The end of the unit that starts at `i` in the text of a string: a character, an escape or a variable.
+fn unit_end(s: str, i: u64, lang: Lang) -> u64 {
+    let n = s.len() - 1
+    let q = s.byte(0)
+    let c = s.byte(i)
+    let e = i + 1
+    if c == 92 {
+        if q == 39 && lang == .Php { return std.num.min(i + 2, n) }
+        let d = if e < n { s.byte(e) } else { 0 }
+        e = e + 1
+        if (d == 117 || d == 120) && e < n && s.byte(e) == 123 {
+            while e < n && s.byte(e) != 125 { e = e + 1 }
+            return std.num.min(e + 1, n)
+        }
+        let digits: u64 = if d == 120 { 2 } else if d == 117 { 4 } else if is_digit(d) { 2 } else { 0 }
+        while digits > 0 && e < n && (is_digit(s.byte(e)) || is_alpha(s.byte(e))) {
+            e = e + 1
+            digits = digits - 1
+        }
+        while e < n && s.byte(e) >= 128 && s.byte(e) < 192 { e = e + 1 }
+        return std.num.min(e, n)
+    }
+    if q == 34 && lang == .Php {
+        if (c == 123 && s.byte(e) == 36) || (c == 36 && s.byte(e) == 123) {
+            let depth: u64 = 0
+            let k = i
+            while k < n {
+                if s.byte(k) == 123 { depth = depth + 1 }
+                if s.byte(k) == 125 {
+                    depth = depth - 1
+                    if depth == 0 { return k + 1 }
+                }
+                k = k + 1
+            }
+            return n
+        }
+        if c == 36 && is_ident(s.byte(e)) {
+            while e < n && is_ident(s.byte(e)) { e = e + 1 }
+            if s.byte(e) == 91 {
+                while e < n && s.byte(e) != 93 { e = e + 1 }
+                return std.num.min(e + 1, n)
+            }
+            if s.byte(e) == 45 && s.byte(e + 1) == 62 && e + 2 < n && is_ident(s.byte(e + 2)) {
+                e = e + 2
+                while e < n && is_ident(s.byte(e)) { e = e + 1 }
+            } else if s.byte(e) == 63 && e + 3 < n && s.byte(e + 1) == 45 && s.byte(e + 2) == 62 {
+                e = e + 3
+                while e < n && is_ident(s.byte(e)) { e = e + 1 }
+            }
+            return e
+        }
+    }
+    while e < n && s.byte(e) >= 128 && s.byte(e) < 192 { e = e + 1 }
+    e
+}
+
+// Cuts a string into literals of at most `head`, then `tail`, columns. Joined, they give the same value.
+fn cut_string(s: str, lang: Lang, head: i64, tail: i64) -> Vec<str> {
+    let parts: Vec<str> = []
+    let n = s.len() - 1
+    let q = s[0..1].clone()
+    let start: u64 = 1
+    let room = head
+    let last = NONE
+    let used: i64 = 2
+    let i: u64 = 1
+    while i < n {
+        let e = unit_end(s, i, lang)
+        let w = width(s[i..e].clone())
+        if used + w > room && i > start {
+            let cut = if last != NONE && last > start { last } else { i }
+            let body = s[start..cut].clone()
+            parts.push("$q$body$q")
+            start = cut
+            used = 2 + width(s[cut..i].clone())
+            last = NONE
+            room = tail
+        }
+        used = used + w
+        if e == i + 1 && s.byte(i) == 32 { last = e }
+        i = e
+    }
+    let body = s[start..n].clone()
+    parts.push("$q$body$q")
+    parts
+}
+
+fn new_tok(kind: Kind, lang: Lang, move text: str, move sp: str) -> Tok {
+    Tok { kind, lang, host: lang, text: move text, sp: move sp }
+}
+
+// Turns one long literal into several, joined with the language's operator.
+fn split_string(mut toks: Vec<Tok>, info: Vec<Info>, page: Page, l: Line, i: u64) -> bool {
+    let lang = toks[i].lang
+    let p = info[i].prev
+    let before = word_at(toks, p)
+    let after = word_at(toks, info[i].next)
+    let opens = p == NONE && lang == .Php
+    let safe = if lang == .Php {
+        (opens || one_of(before, "( , . .= = [ ; => return echo ? : ?? ??= case && || { }")) &&
+            (info[i].next == NONE || one_of(after, ") , . ; ] : ? ?? && || } =>"))
+    } else {
+        one_of(before, "( , = [ + += return ? : && ||") && one_of(after, ") , ; ] + ? && || }")
+    }
+    if !safe && lang != .Php { return false }
+    if one_of(before, "-> ?-> :: declare") || (p != NONE && toks[p].kind == .Str) { return false }
+    let wrap = if safe { 0i64 } else { 1i64 }
+    let head = LIMIT - page.from[i] - 2 - wrap
+    let tail = LIMIT - l.indent - 2 * STEP - 4
+    // Little room is left on this line: start the string on the next.
+    if head < 24 && !(lang == .Js && before == "return") && try_break(mut toks, l, i) { return true }
+    if tail < 24 { tail = 24 }
+    if head < 24 { head = 24 }
+    let parts = cut_string(toks[i].text, lang, head, tail)
+    if parts.len() < 2 { return false }
+    let host = toks[i].host
+    let made: Vec<Tok> = []
+    let old = toks.remove(i) catch { std.NotFound => return false }
+    for k in 0..parts.len() {
+        if k > 0 { made.push(new_tok(.Op, lang, if lang == .Php { "." } else { "+" }, " ")) }
+        let t = new_tok(.Str, lang, parts[k].clone(), if k > 0 { " " } else { "" })
+        t.brk = k > 0
+        made.push(move t)
+    }
+    if !safe {
+        made.insert(0, new_tok(.Op, lang, "(", "")) catch { std.NotFound => return true }
+        made.push(new_tok(.Op, lang, ")", ""))
+    }
+    made[0].nl = old.nl
+    made[0].sp = old.sp.clone()
+    made[0].brk = old.brk
+    made[0].out_ws = old.out_ws
+    let k = made.len()
+    while k > 0 {
+        k = k - 1
+        let t = made.pop() catch { std.NotFound => return true }
+        t.host = host
+        toks.insert(i, move t) catch { std.NotFound => return true }
+    }
+    true
+}

@@ -1,0 +1,18 @@
+<?php
+$items = ['one' => 1, 'two' => 2];
+if ($items) {
+    $title = 'A list of things';
+    ?>
+<section class="list">
+    <div class="row">
+        <h2><?= $title ?></h2>
+        <ul>
+            <?php foreach ($items as $name => $count) : ?>
+                <li class="item"><?= $name ?>: <?= $count ?></li>
+            <?php endforeach; ?>
+        </ul>
+    </div>
+</section>
+    <?php
+}
+?>

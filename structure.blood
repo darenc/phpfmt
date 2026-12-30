@@ -1,0 +1,160 @@
+namespace phpfmt
+
+// What a code token does to the nesting around it.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    Plain,
+    // `{` that holds statements.
+    OpenCode,
+    // `{` of a switch.
+    OpenSwitch,
+    // `(`, `[`, `#[`, and `{` that holds a list or an expression.
+    OpenList,
+    Close,
+    // The `:` that opens `if (...) :` and friends.
+    AltOpen,
+    AltSwitch,
+    // `else`/`elseif` and `endif` and friends in that syntax.
+    AltMid,
+    AltEnd,
+    Case,
+}
+
+pub const NONE: u64 = 0xFFFF_FFFF_FFFF
+
+@derive(Copy)
+pub struct Info {
+    role: Role = .Plain,
+    // The matching bracket.
+    mate: u64 = NONE,
+    // Neighbours in the same language, comments and PHP tags left out.
+    prev: u64 = NONE,
+    next: u64 = NONE,
+    // Ends the header of a control structure that has no braces.
+    header_end: bool = false,
+    // `?` and `:` of a conditional expression.
+    ternary: bool = false,
+}
+
+pub fn is_code(t: Tok) -> bool {
+    match t.kind {
+        .Ident | .Var | .Num | .Str | .Op => true,
+        .Opaque => t.lang != .Html,
+        _ => false,
+    }
+}
+
+pub fn is_comment(t: Tok) -> bool { t.kind == .LineComment || t.kind == .BlockComment }
+
+// The text of token `i` if it is an operator or a word, else "".
+pub fn word_at(toks: Vec<Tok>, i: u64) -> str {
+    if i >= toks.len() { return "" }
+    if toks[i].kind == .Op { return toks[i].text.clone() }
+    if toks[i].kind == .Ident { return toks[i].name.clone() }
+    ""
+}
+
+// Whether an expression can end at token `i`, so that an operator after it takes two operands.
+pub fn ends_operand(toks: Vec<Tok>, i: u64) -> bool {
+    if i >= toks.len() { return false }
+    match toks[i].kind {
+        .Var | .Num | .Str | .Opaque => true,
+        .Ident => !one_of(toks[i].name, "return echo print case public protected private static readonly var const typeof"),
+        .Op => one_of(toks[i].text, ") ] } ++ --"),
+        _ => false,
+    }
+}
+
+pub fn analyze(toks: Vec<Tok>) -> Vec<Info> {
+    let info = Vec.filled<Info>(toks.len(), Info {})
+    link(toks, mut info, .Php)
+    link(toks, mut info, .Js)
+    link(toks, mut info, .Css)
+    for i in 0..toks.len() {
+        if is_code(toks[i]) && toks[i].lang != .Css { classify(toks, mut info, i) }
+    }
+    info
+}
+
+fn link(toks: Vec<Tok>, mut info: Vec<Info>, lang: Lang) {
+    let open: Vec<u64> = []
+    let last = NONE
+    for i in 0..toks.len() {
+        if toks[i].lang != lang { continue }
+        if toks[i].kind == .PhpOpen || toks[i].kind == .PhpEcho || toks[i].kind == .PhpClose {
+            last = NONE
+            continue
+        }
+        if !is_code(toks[i]) { continue }
+        info[i].prev = last
+        if last != NONE { info[last].next = i }
+        last = i
+        if toks[i].kind != .Op { continue }
+        if one_of(toks[i].text, "( [ { #[") {
+            open.push(i)
+            info[i].role = if toks[i].text == "{" { Role.OpenCode } else { Role.OpenList }
+        } else if one_of(toks[i].text, ") ] }") && open.len() > 0 {
+            let o = open[open.len() - 1]
+            open.truncate(open.len() - 1)
+            info[i].role = .Close
+            info[i].mate = o
+            info[o].mate = i
+        }
+    }
+}
+
+fn classify(toks: Vec<Tok>, mut info: Vec<Info>, i: u64) {
+    let php = toks[i].lang == .Php
+    let word = word_at(toks, i)
+    let prev = word_at(toks, info[i].prev)
+    if word == "{" {
+        if one_of(prev, "-> ?-> :: $") || prev.ends_with("\\") {
+            info[i].role = .OpenList
+        } else if prev == ")" {
+            let o = info[info[i].prev].mate
+            let head = if o == NONE { "" } else { word_at(toks, info[o].prev) }
+            if head == "switch" { info[i].role = .OpenSwitch }
+            if head == "match" && php { info[i].role = .OpenList }
+        }
+        return
+    }
+    if word == "?" {
+        if ends_operand(toks, info[i].prev) { info[i].ternary = true }
+        return
+    }
+    if toks[i].kind != .Ident || one_of(prev, "-> ?-> :: . ?. function const new") { return }
+    if one_of(word, "if elseif for foreach while switch declare with") {
+        let o = info[i].next
+        if word_at(toks, o) != "(" { return }
+        let c = info[o].mate
+        if c == NONE { return }
+        let n = info[c].next
+        let after = word_at(toks, n)
+        if php && after == ":" {
+            info[n].role = if word == "switch" { .AltSwitch } else { .AltOpen }
+            if word == "elseif" { info[i].role = .AltMid }
+        } else if after != "{" && after != ";" {
+            if word == "while" && prev == "}" {
+                let b = info[info[i].prev].mate
+                if b != NONE && word_at(toks, info[b].prev) == "do" { return }
+            }
+            if n != NONE { info[c].header_end = true }
+        }
+    } else if word == "else" {
+        let n = info[i].next
+        let after = word_at(toks, n)
+        if php && after == ":" && (info[i].prev == NONE || one_of(prev, "; } : {")) {
+            info[i].role = .AltMid
+            info[n].role = .AltOpen
+        } else if after != "{" && after != "if" && n != NONE && after != ":" {
+            info[i].header_end = true
+        }
+    } else if word == "do" {
+        if word_at(toks, info[i].next) != "{" { info[i].header_end = true }
+    } else if php && one_of(word, "endif endfor endforeach endwhile endswitch enddeclare") {
+        info[i].role = .AltEnd
+    } else if (word == "case" || word == "default") && (info[i].prev == NONE || one_of(prev, "; } : {")) {
+        // Only counts directly inside a switch, which layout knows.
+        info[i].role = .Case
+    }
+}

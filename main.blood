@@ -1,0 +1,77 @@
+namespace phpfmt
+
+const USAGE: str = "usage: phpfmt [-w | --check] [FILE...]\n  FILE     print the formatted file; with no FILE, format standard input\n  -w       write the result back to each FILE\n  --check  change nothing; exit 1 if a FILE is not formatted\n"
+
+@derive(Copy, Eq)
+enum Mode { Print, Write, Check }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run()? } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("phpfmt: cannot read or write $path")
+                2
+            },
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("phpfmt: input is not UTF-8 (byte $at)")
+                2
+            },
+        }
+    }
+}
+
+fn run() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let mode: Mode = .Print
+    let files: Vec<str> = []
+    for a in std.os.args() {
+        if a == "-w" || a == "--write" {
+            mode = .Write
+        } else if a == "--check" {
+            mode = .Check
+        } else if a == "-h" || a == "--help" {
+            std.sys.Stdio.write_out(USAGE)?
+            return 0
+        } else if a.starts_with("-") && a != "-" {
+            std.sys.Stdio.eprintln("phpfmt: unknown option $a\n$USAGE")
+            return 2
+        } else {
+            files.push(a.clone())
+        }
+    }
+    if files.is_empty() {
+        if mode == .Write {
+            std.sys.Stdio.eprintln("phpfmt: -w needs a FILE")
+            return 2
+        }
+        files.push("-")
+    }
+    let status: u8 = 0
+    for f in files {
+        let src = if f == "-" { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? } else { std.sys.Fs.read_text(f)? }
+        if find_problem(src) is .Some(p) {
+            std.sys.Stdio.eprintln("$f:${p.line}: ${p.what}; not formatted")
+            status = 2
+            continue
+        }
+        let text = format(src)
+        if mode == .Check {
+            if text != src {
+                std.sys.Stdio.eprintln("$f: not formatted")
+                status = std.num.max(status, 1)
+            }
+            continue
+        }
+        for n in long_lines(text) {
+            std.sys.Stdio.eprintln("$f:$n: longer than 120 characters, with no safe place to break it")
+        }
+        if mode == .Print {
+            std.sys.Stdio.write_out(text)?
+        } else if text != src {
+            std.sys.write_text(f, text)?
+        }
+    }
+    status
+}

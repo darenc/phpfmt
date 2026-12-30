@@ -1,0 +1,5 @@
+Package {
+    name: "phpfmt"
+    version: "0.1.0"
+    entry: "phpfmt.main"
+}

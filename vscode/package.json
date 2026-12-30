@@ -1,0 +1,63 @@
+{
+  "name": "phpfmt-blood",
+  "displayName": "phpfmt (.phtml)",
+  "description": "Formats .phtml files, which mix PHP and HTML, on save or on request.",
+  "version": "0.2.0",
+  "publisher": "local",
+  "private": true,
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Formatters"
+  ],
+  "activationEvents": [
+    "onLanguage:php"
+  ],
+  "main": "./extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    },
+    "virtualWorkspaces": true
+  },
+  "contributes": {
+    "configuration": {
+      "title": "phpfmt",
+      "properties": {
+        "phpfmtBlood.formatOnSave": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Format .phtml files when they are saved. Other PHP files are never formatted on save."
+        },
+        "phpfmtBlood.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Path to the phpfmt program. Leave empty to use the one that comes with the extension."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "phpfmtBlood.format",
+        "title": "Format This File",
+        "category": "phpfmt",
+        "enablement": "editorLangId == php"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "phpfmtBlood.format",
+        "key": "shift+alt+f",
+        "linux": "ctrl+shift+i",
+        "when": "editorTextFocus && !editorReadonly && resourceExtname =~ /^\\.phtml$/i"
+      }
+    ]
+  },
+  "scripts": {
+    "package": "node package.js",
+    "test": "node test/run.js"
+  }
+}

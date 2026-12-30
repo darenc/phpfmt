@@ -1,0 +1,125 @@
+namespace phpfmt
+
+// Formats `src`, and checks that the result is stable and has no long lines.
+fn tidy(src: str) -> str {
+    let text = format(src)
+    assert format(text) == text
+    assert long_lines(text).is_empty()
+    text
+}
+
+test "markup inside top-level PHP starts at the margin" {
+    let src = "<?php\nif ($$a) {\n$$b = 1;\n?>\n<div>\n<p>\nhi\n</p>\n</div>\n<?php\n} else {\nfoo();\n}\n"
+    assert tidy(src) == "<?php\nif ($$a) {\n    $$b = 1;\n    ?>\n<div>\n    <p>\n        hi\n    </p>\n</div>\n    <?php\n} else {\n    foo();\n}\n"
+}
+
+test "template tags align with each other" {
+    let src = "<ul>\n  <?php foreach ($$xs as $$x) : ?>\n  <li><?= $$x ?></li>\n     <?php endforeach; ?>\n</ul>\n"
+    assert tidy(src) == "<ul>\n    <?php foreach ($$xs as $$x) : ?>\n        <li><?= $$x ?></li>\n    <?php endforeach; ?>\n</ul>\n"
+}
+
+test "PHP inside markup is indented with the markup, however deep the PHP around it" {
+    let src = "<?php if ($$a) {\nif ($$b) { ?>\n<div>\n<p>\n<?php\nforeach ($$c as $$d) {\necho $$d;\n}\n?>\n<?php if ($$e): ?>\nx\n<?php else: ?>\n<b>y</b>\n<?php endif; ?>\n</p>\n</div>\n<?php }\n} ?>\n"
+    let text = tidy(src)
+    assert text.contains("    <p>\n        <?php\n        foreach ($$c as $$d) {\n            echo $$d;\n        }\n        ?>\n")
+    assert text.contains("        <?php if ($$e): ?>\n            x\n        <?php else: ?>\n            <b>y</b>\n        <?php endif; ?>\n    </p>\n</div>\n")
+}
+
+test "strings, heredocs and preformatted text are untouched" {
+    let src = "<?php\n$$a = 'x   y\n  z';\n$$b = <<<EOT\n  a   b\nEOT;\n?>\n<pre>\n a   b\n</pre>\n<textarea>\n  c\n</textarea>\n"
+    assert tidy(src) == src
+}
+
+test "a long string is split without changing its value" {
+    let words = "lorem ipsum  dolor sit amet consectetur adipiscing elit sed do eiusmod tempor "
+    let text = tidy("<?php\n$$s = '$words$words';\n")
+    assert text.replace("' .\n    '", "") == "<?php\n$$s = '$words$words';\n"
+    // Next to an operator that binds tighter, the pieces need parentheses.
+    let test_text = tidy("<?php\n$$s = '$words$words' === $$t;\n")
+    assert test_text.contains("('lorem")
+    assert test_text.contains("')")
+}
+
+test "variables and escapes in a long string stay whole" {
+    let fill = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let text = tidy("<?php\n$$s = \"$fill{$$user['first name']} b\";\n")
+    assert text.contains("{$$user['first name']}")
+}
+
+test "long calls and conditions are broken at their outermost points" {
+    let long = "'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'"
+    assert tidy("<?php\nfoo($long, $long, 1);\n") == "<?php\nfoo(\n    $long,\n    $long,\n    1\n);\n"
+    assert tidy("<?php\nif ($$a == $long && $$b == $long || $$c) {\nd();\n}\n") ==
+        "<?php\nif (\n    $$a == $long\n    && $$b == $long\n    || $$c\n) {\n    d();\n}\n"
+}
+
+test "long tags get one attribute on each line" {
+    let url = "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert tidy("<img src=\"$url\" alt=\"two  spaces\" class=\"a b\" id=\"abcdefgh\">\n") ==
+        "<img\n    src=\"$url\"\n    alt=\"two  spaces\"\n    class=\"a b\"\n    id=\"abcdefgh\"\n>\n"
+}
+
+test "no whitespace appears between inline output" {
+    let src = "<div>\n<?php for ($$i = 0; $$i < 3; $$i++): ?>\n<?= $$i ?>\n<?php endfor; ?>\n</div>\n"
+    assert tidy(src) == src.replace("<?php for", "    <?php for")
+}
+
+test "nothing is printed before the first case of a switch" {
+    let src = "<div>\n<?php if ($$a): ?>\n    <?php switch ($$b): ?>\n<?php case 1: ?>\n    <b>1</b>\n<?php endswitch; ?>\n<?php endif; ?>\n</div>\n"
+    assert tidy(src).contains("<?php switch ($$b): ?>\n<?php case 1: ?>\n")
+}
+
+test "branches that open the same tag do not nest" {
+    let src = "<?php if ($$a): ?>\n<div class=\"a\">\n<?php else: ?>\n<div>\n<?php endif; ?>\n<p>x</p>\n</div>\n"
+    assert tidy(src) == "<?php if ($$a): ?>\n<div class=\"a\">\n<?php else: ?>\n<div>\n<?php endif; ?>\n    <p>x</p>\n</div>\n"
+}
+
+test "an else lines up with its own if" {
+    let src = "<?php\nforeach ($$a as $$b)\nif ($$b)\nc();\nelse\nd();\ne();\n"
+    assert tidy(src) == "<?php\nforeach ($$a as $$b)\n    if ($$b)\n        c();\n    else\n        d();\ne();\n"
+}
+
+test "scripts and styles are indented by their brackets" {
+    let src = "<script>\nfunction f() {\nvar t = `a\n b`;\nreturn /[/'\"]/.test(t);\n}\n</script>\n<style>\n.a {\ncolor: red;\n}\n</style>\n"
+    assert tidy(src) == "<script>\n    function f() {\n        var t = `a\n b`;\n        return /[/'\"]/.test(t);\n    }\n</script>\n<style>\n    .a {\n        color: red;\n    }\n</style>\n"
+}
+
+test "a long line that ends in the start of a comment is broken" {
+    let long = "'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'"
+    assert tidy("<?php\n$$a = $long; $$b = $long; /*\nnote\n*/\n").contains(";\n$$b = ")
+}
+
+test "a brace that ends a long line gets a line of its own" {
+    let long = "'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'"
+    assert tidy("<?php\nif ($$c) { // note\n$$a = $long; $$b = $long; }\n") ==
+        "<?php\nif ($$c) { // note\n    $$a = $long;\n    $$b = $long;\n}\n"
+}
+
+test "line endings and the end of the file are kept" {
+    assert format("<?php\r\nif ($$a) {\r\nb();\r\n}\r\n") == "<?php\r\nif ($$a) {\r\n    b();\r\n}\r\n"
+    assert format("<b>x</b>") == "<b>x</b>"
+    assert format("<?php a(); ?>") == "<?php a(); ?>"
+    assert format("") == ""
+}
+
+test "text that cannot be broken is reported" {
+    let word = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert long_lines(format("<p>x</p>\n<img src=\"$word$word\">\n")).len() == 1
+}
+
+// The line and text of the problem in `src`, or "".
+fn problem(src: str) -> str {
+    let .Some(p) = find_problem(src) else { return "" }
+    "${p.line}: ${p.what}"
+}
+
+test "half-typed PHP is refused" {
+    let quote = "unclosed string, heredoc or comment"
+    assert problem("<?php\n$$a = 'x;\n$$b = 1;\n") == "2: $quote"
+    assert problem("<?php\n\n$$a = \"x {$$b['c']} \\\";\n") == "3: $quote"
+    assert problem("<?php\n$$a = <<<EOT\nx\n") == "2: $quote"
+    assert problem("<p>\n<?php /* x ?>\n") == "2: $quote"
+    assert problem("<?php\nif ($$a) {\nfoo(1;\n}\n") == "4: unexpected '}'"
+    assert problem("<?php\nif ($$a) {\nfoo();\n") == "2: unclosed bracket"
+    assert problem("<?php if ($$a) { ?>\n<b>it's (</b>\n<?php } $$s = 'a\\\\'; /* ( */ #[A] ?>") == ""
+}

@@ -1,0 +1,766 @@
+namespace phpfmt
+
+// Splits a mixed PHP/HTML file into one flat token stream. Whitespace is kept
+// beside each token (`nl`, `sp`) so layout can change it only where that is safe.
+
+@derive(Copy, Eq, Show)
+pub enum Lang { Html, Php, Js, Css }
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    // HTML
+    Word, TagOpen, Attr, TagEnd, CloseTag, Comment,
+    // PHP tags
+    PhpOpen, PhpEcho, PhpClose,
+    // PHP, JavaScript and CSS code
+    Ident, Var, Num, Str, LineComment, BlockComment, Op,
+    // Text that is never changed: heredocs, regexes, templates, pieces of strings that hold PHP
+    Opaque,
+}
+
+pub struct Tok {
+    kind: Kind,
+    lang: Lang,
+    // The language around a PHP tag; the same as `lang` for other tokens.
+    host: Lang,
+    text: str,
+    // Lower-case tag name or identifier, else empty.
+    name: str = "",
+    // Newlines between the previous token and this one.
+    nl: u64 = 0,
+    // Whitespace after the last of those newlines, or all of it for `fixed` tokens.
+    sp: str = "",
+    // The source prints whitespace here, not counting a newline that `?>` swallows.
+    out_ws: bool = false,
+    // Whitespace before this token must stay exactly as it was.
+    fixed: bool = false,
+    // Layout wants a new line before this token.
+    brk: bool = false,
+}
+
+pub struct Lexer {
+    src: str,
+    pos: u64 = 0,
+    toks: Vec<Tok>,
+    nl: u64 = 0,
+    sp: str = "",
+    out_ws: bool = false,
+    host: Lang = .Html,
+    fixed: bool = false,
+    // Where the first PHP string, heredoc or comment without an end starts.
+    unclosed: Option<u64> = .None,
+}
+
+// Why a file is not safe to format.
+pub struct Problem { line: u64, what: str }
+
+pub fn is_space(c: u8) -> bool { c == 32 || (c >= 9 && c <= 13) }
+pub fn is_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+pub fn is_alpha(c: u8) -> bool { (c >= 97 && c <= 122) || (c >= 65 && c <= 90) }
+pub fn is_ident(c: u8) -> bool { is_alpha(c) || is_digit(c) || c == 95 || c >= 128 }
+
+// Whether `word` is one of the space-separated words in `list`.
+pub fn one_of(word: str, list: str) -> bool {
+    let n = word.len()
+    if n == 0 { return false }
+    let i: u64 = 0
+    let total = list.len()
+    while i < total {
+        let j = i
+        while j < total && list.byte(j) != 32 { j = j + 1 }
+        if j - i == n {
+            let k: u64 = 0
+            while k < n && list.byte(i + k) == word.byte(k) { k = k + 1 }
+            if k == n { return true }
+        }
+        i = j + 1
+    }
+    false
+}
+
+fn Lexer.at(l: Lexer, i: u64) -> u8 {
+    if i < l.src.len() { l.src.byte(i) } else { 0 }
+}
+
+fn Lexer.done(l: Lexer) -> bool { l.pos >= l.src.len() }
+
+// Whether the source at `i` holds `s`, which is lower case, in any case.
+fn Lexer.has(l: Lexer, i: u64, s: str) -> bool {
+    let n = s.len()
+    if i + n > l.src.len() { return false }
+    for k in 0..n {
+        let c = l.src.byte(i + k)
+        let d = if c >= 65 && c <= 90 { c + 32 } else { c }
+        if d != s.byte(k) { return false }
+    }
+    true
+}
+
+fn Lexer.php_at(l: Lexer, i: u64) -> bool {
+    if l.at(i) != 60 || l.at(i + 1) != 63 { return false }
+    if l.at(i + 2) == 61 { return true }
+    l.has(i, "<?php") && (i + 5 >= l.src.len() || is_space(l.at(i + 5)))
+}
+
+// Reads whitespace and keeps it for the next token.
+fn Lexer.space(mut l: Lexer) {
+    // At the end of the file, keep what was read before.
+    if l.done() { return }
+    let start = l.pos
+    let last = start
+    let nl: u64 = 0
+    while !l.done() && is_space(l.at(l.pos)) {
+        if l.at(l.pos) == 10 {
+            nl = nl + 1
+            last = l.pos + 1
+        }
+        l.pos = l.pos + 1
+    }
+    let from = start
+    let count = l.toks.len()
+    if count > 0 && l.toks[count - 1].kind == .PhpClose {
+        if l.at(from) == 10 {
+            from = from + 1
+        } else if l.at(from) == 13 && l.at(from + 1) == 10 {
+            from = from + 2
+        }
+    }
+    l.out_ws = l.pos > from
+    l.nl = nl
+    l.sp = if l.fixed { l.src[start..l.pos].clone() } else { l.src[last..l.pos].clone() }
+}
+
+fn Lexer.emit_named(mut l: Lexer, kind: Kind, lang: Lang, end: u64, move name: str) {
+    let text = l.src[l.pos..end].clone()
+    let sp = std.mem.replace(mut l.sp, move "")
+    let tok = Tok {
+        kind, lang, host: l.host, text: move text, name: move name,
+        nl: l.nl, sp: move sp, out_ws: l.out_ws, fixed: l.fixed,
+    }
+    l.toks.push(move tok)
+    l.nl = 0
+    l.out_ws = false
+    l.pos = end
+}
+
+fn Lexer.emit(mut l: Lexer, kind: Kind, lang: Lang, end: u64) {
+    l.emit_named(kind, lang, end, move "")
+}
+
+pub fn lex(src: str) -> Vec<Tok> {
+    let l = Lexer { src: src.clone(), toks: [] }
+    l.html()
+    // A last empty token carries the whitespace at the end of the file.
+    l.space()
+    let end = l.pos
+    l.emit(.Word, .Html, end)
+    std.mem.take(mut l.toks)
+}
+
+// Unclosed quotes and brackets in PHP. With one missing, code and text cannot be told apart, and
+// formatting could change what is in a string.
+pub fn find_problem(src: str) -> Option<Problem> {
+    let l = Lexer { src: src.clone(), toks: [] }
+    l.html()
+    if l.unclosed is .Some(at) {
+        let line: u64 = 1
+        for i in 0..at { if src.byte(i) == 10 { line = line + 1 } }
+        return .Some(Problem { line, what: "unclosed string, heredoc or comment" })
+    }
+    let line: u64 = 1
+    let open: Vec<u8> = []
+    let lines: Vec<u64> = []
+    for t in l.toks {
+        line = line + t.nl
+        if t.kind == .Op && t.lang == .Php {
+            let c = t.text.byte(t.text.len() - 1)
+            if one_of(t.text, "( [ { #[") {
+                open.push(if c == 40 { 41 } else { c + 2 })
+                lines.push(line)
+            } else if one_of(t.text, ") ] }") {
+                let n = open.len()
+                if n == 0 || open[n - 1] != c {
+                    let text = t.text.clone()
+                    return .Some(Problem { line, what: "unexpected '$text'" })
+                }
+                open.truncate(n - 1)
+                lines.truncate(n - 1)
+            }
+        }
+        for i in 0..t.text.len() { if t.text.byte(i) == 10 { line = line + 1 } }
+    }
+    let n = lines.len()
+    if n > 0 { return .Some(Problem { line: lines[n - 1], what: "unclosed bracket" }) }
+    .None
+}
+
+// ---- HTML ----
+
+fn Lexer.html(mut l: Lexer) {
+    while true {
+        l.space()
+        if l.done() { return }
+        let p = l.pos
+        if l.php_at(p) {
+            l.php()
+        } else if l.has(p, "<!--") {
+            l.pieces("-->", .Comment, .Html)
+        } else if l.has(p, "<!") || l.has(p, "<?") {
+            let e = p
+            while e < l.src.len() && l.at(e) != 62 { e = e + 1 }
+            l.emit_named(.Word, .Html, std.num.min(e + 1, l.src.len()), move "!")
+        } else if l.has(p, "</") && (is_alpha(l.at(p + 2)) || l.php_at(p + 2)) {
+            l.close_tag()
+        } else if l.at(p) == 60 && (is_alpha(l.at(p + 1)) || l.php_at(p + 1)) {
+            l.tag()
+        } else {
+            let e = l.word_end(p)
+            l.emit(.Word, .Html, e)
+        }
+    }
+}
+
+// Whether markup, and not a plain `<`, starts at `i`.
+fn Lexer.markup_at(l: Lexer, i: u64) -> bool {
+    if l.at(i) != 60 { return false }
+    let c = l.at(i + 1)
+    is_alpha(c) || c == 33 || c == 63 || (c == 47 && (is_alpha(l.at(i + 2)) || l.php_at(i + 2))) || l.php_at(i + 1)
+}
+
+fn Lexer.word_end(l: Lexer, start: u64) -> u64 {
+    let e = start
+    let n = l.src.len()
+    while e < n {
+        if is_space(l.at(e)) || (e > start && l.markup_at(e)) { return e }
+        // A Vue/Twig `{{ expression }}` is code: keep it in one piece.
+        if l.at(e) == 123 && l.at(e + 1) == 123 {
+            let k = e + 2
+            while k < n && !(l.at(k) == 125 && l.at(k + 1) == 125) && !l.php_at(k) { k = k + 1 }
+            if k < n && l.at(k) == 125 {
+                e = k + 2
+                continue
+            }
+        }
+        e = e + 1
+    }
+    e
+}
+
+fn Lexer.name_end(l: Lexer, start: u64) -> u64 {
+    let e = start
+    while is_ident(l.at(e)) || l.at(e) == 45 || l.at(e) == 58 || l.at(e) == 46 { e = e + 1 }
+    e
+}
+
+fn Lexer.close_tag(mut l: Lexer) {
+    let ns = l.pos + 2
+    let e = l.name_end(ns)
+    let name = std.text.ascii_lower_str(l.src[ns..e].clone())
+    let k = e
+    while is_space(l.at(k)) { k = k + 1 }
+    if l.at(k) == 62 {
+        l.emit_named(.CloseTag, .Html, k + 1, move name)
+        return
+    }
+    l.emit_named(.CloseTag, .Html, e, move name)
+}
+
+fn Lexer.tag(mut l: Lexer) {
+    let e = l.name_end(l.pos + 1)
+    let name = std.text.ascii_lower_str(l.src[l.pos + 1..e].clone())
+    let key = name.clone()
+    l.emit_named(.TagOpen, .Html, e, move name)
+    // The quote that is open, kept across PHP tags inside the value.
+    let quote = 0u8
+    let value = false
+    let script_kind: str = ""
+    let closed = false
+    while true {
+        if quote == 0 {
+            l.space()
+            if l.nl > 0 || l.sp.len() > 0 { value = false }
+        }
+        if l.done() { return }
+        let p = l.pos
+        if l.php_at(p) {
+            l.php()
+            continue
+        }
+        if quote == 0 && l.at(p) == 62 {
+            l.emit_named(.TagEnd, .Html, p + 1, move key.clone())
+            break
+        }
+        if quote == 0 && l.at(p) == 47 && l.at(p + 1) == 62 {
+            l.emit_named(.TagEnd, .Html, p + 2, move key.clone())
+            closed = true
+            break
+        }
+        let k = p
+        while k < l.src.len() {
+            let c = l.at(k)
+            if l.php_at(k) { break }
+            if quote != 0 {
+                if c == quote { quote = 0 }
+            } else {
+                if is_space(c) || c == 62 { break }
+                if c == 47 && l.at(k + 1) == 62 && !value { break }
+                if (c == 34 || c == 39) && value { quote = c }
+                if c == 61 { value = true }
+            }
+            k = k + 1
+        }
+        if key == "script" && l.has(p, "type=") {
+            script_kind = std.text.ascii_lower_str(l.src[p + 5..k].clone())
+        }
+        l.emit(.Attr, .Html, k)
+    }
+    if closed { return }
+    if key == "script" {
+        let code = script_kind.is_empty() || script_kind.contains("javascript") || script_kind.contains("module") ||
+            script_kind.contains("ecmascript") || script_kind.contains("json")
+        if !code || !l.embedded(.Js, "</script", !script_kind.contains("json")) { l.raw("</script") }
+    } else if key == "style" {
+        if !l.embedded(.Css, "</style", false) { l.raw("</style") }
+    } else if key == "pre" {
+        l.raw("</pre")
+    } else if key == "textarea" {
+        l.raw("</textarea")
+    }
+}
+
+// Content whose whitespace matters: copied as it is, PHP included.
+fn Lexer.raw(mut l: Lexer, stop: str) {
+    l.fixed = true
+    while !l.done() && !l.has(l.pos, stop) {
+        if l.php_at(l.pos) {
+            l.php()
+            continue
+        }
+        let e = l.pos
+        while e < l.src.len() && !l.php_at(e) && !l.has(e, stop) { e = e + 1 }
+        l.emit(.Opaque, .Html, e)
+    }
+    if !l.done() { l.close_tag() }
+    l.fixed = false
+}
+
+// Text up to and including `stop`, with any PHP tags in it lexed as PHP.
+fn Lexer.pieces(mut l: Lexer, stop: str, kind: Kind, lang: Lang) {
+    let whole = true
+    while !l.done() {
+        let e = l.pos
+        let ended = false
+        while e < l.src.len() && !l.php_at(e) {
+            if l.has(e, stop) {
+                e = e + stop.len()
+                ended = true
+                break
+            }
+            e = e + 1
+        }
+        if !ended && e < l.src.len() { whole = false }
+        if e > l.pos { l.emit(if whole { kind } else { .Opaque }, lang, e) }
+        if ended { return }
+        if l.php_at(l.pos) { l.php() }
+    }
+}
+
+// ---- PHP ----
+
+fn Lexer.php(mut l: Lexer) {
+    if l.at(l.pos + 2) == 61 {
+        l.emit(.PhpEcho, .Php, l.pos + 3)
+    } else {
+        l.emit(.PhpOpen, .Php, l.pos + 5)
+    }
+    while true {
+        l.space()
+        if l.done() { return }
+        let p = l.pos
+        let c = l.at(p)
+        if c == 63 && l.at(p + 1) == 62 {
+            l.emit(.PhpClose, .Php, p + 2)
+            return
+        }
+        if (c == 47 && l.at(p + 1) == 47) || (c == 35 && l.at(p + 1) != 91) {
+            let e = p
+            while e < l.src.len() && l.at(e) != 10 && !(l.at(e) == 63 && l.at(e + 1) == 62) { e = e + 1 }
+            while e > p && is_space(l.at(e - 1)) { e = e - 1 }
+            l.emit(.LineComment, .Php, e)
+        } else if c == 47 && l.at(p + 1) == 42 {
+            let e = l.until(p + 2, "*/")
+            l.emit_closed(.BlockComment, e)
+        } else if c == 39 || c == 34 || c == 96 {
+            let e = l.php_string(p)
+            l.emit_closed(if c == 96 { .Opaque } else { .Str }, e)
+        } else if c == 60 && l.has(p, "<<<") && l.heredoc_end(p) > 0 {
+            let e = l.heredoc_end(p)
+            l.emit_closed(.Opaque, e)
+        } else if c == 36 && is_ident(l.at(p + 1)) {
+            let e = p + 1
+            while is_ident(l.at(e)) { e = e + 1 }
+            l.emit(.Var, .Php, e)
+        } else if is_digit(c) {
+            l.emit(.Num, .Php, l.number_end(p))
+        } else if is_ident(c) || (c == 92 && is_ident(l.at(p + 1))) {
+            let e = p
+            while is_ident(l.at(e)) || l.at(e) == 92 { e = e + 1 }
+            let name = std.text.ascii_lower_str(l.src[p..e].clone())
+            if (name == "b") && (l.at(e) == 39 || l.at(e) == 34) {
+                let end = l.php_string(e)
+                l.emit_closed(.Opaque, end)
+                continue
+            }
+            let halt = name == "__halt_compiler"
+            l.emit_named(.Ident, .Php, e, move name)
+            if halt {
+                l.fixed = true
+                let end = l.src.len()
+                l.emit(.Opaque, .Php, end)
+                l.fixed = false
+                return
+            }
+        } else if c == 40 && l.cast_end(p) > 0 {
+            l.emit(.Opaque, .Php, l.cast_end(p))
+        } else {
+            let n = op_len(l.src, p, "=== !== <=> **= ... <<= >>= ??= ?->",
+                "-> => :: == != <> <= >= && || ?? .= += -= *= /= %= &= |= ^= ++ -- << >> ** #[ |>")
+            l.emit(.Op, .Php, p + n)
+        }
+    }
+}
+
+// Emits a PHP token whose end may be missing, which an `end` past the file says.
+fn Lexer.emit_closed(mut l: Lexer, kind: Kind, end: u64) {
+    if end <= l.src.len() {
+        l.emit(kind, .Php, end)
+        return
+    }
+    if l.unclosed.is_none() { l.unclosed = .Some(l.pos) }
+    let all = l.src.len()
+    l.emit(.Opaque, .Php, all)
+}
+
+fn op_len(src: str, p: u64, three: str, two: str) -> u64 {
+    if p + 3 <= src.len() && src.is_char_boundary(p + 3) && one_of(src[p..p + 3], three) { return 3 }
+    if p + 2 <= src.len() && src.is_char_boundary(p + 2) && one_of(src[p..p + 2], two) { return 2 }
+    1
+}
+
+// The end of the text that `stop` closes, or past the end of the file if nothing does.
+fn Lexer.until(l: Lexer, from: u64, stop: str) -> u64 {
+    let e = from
+    while e < l.src.len() {
+        if l.has(e, stop) { return e + stop.len() }
+        e = e + 1
+    }
+    l.src.len() + 1
+}
+
+fn Lexer.number_end(l: Lexer, p: u64) -> u64 {
+    let e = p
+    let hex = l.at(p) == 48 && (l.at(p + 1) == 120 || l.at(p + 1) == 88)
+    while true {
+        let c = l.at(e)
+        if is_ident(c) || (c == 46 && is_digit(l.at(e + 1))) {
+            e = e + 1
+            if !hex && (c == 101 || c == 69) && (l.at(e) == 43 || l.at(e) == 45) && is_digit(l.at(e + 1)) { e = e + 1 }
+        } else {
+            break
+        }
+    }
+    e
+}
+
+// `(int)` and friends must stay on one line.
+fn Lexer.cast_end(l: Lexer, p: u64) -> u64 {
+    let s = p + 1
+    while l.at(s) == 32 || l.at(s) == 9 { s = s + 1 }
+    let e = s
+    while is_alpha(l.at(e)) { e = e + 1 }
+    let word = std.text.ascii_lower_str(l.src[s..e].clone())
+    while l.at(e) == 32 || l.at(e) == 9 { e = e + 1 }
+    if l.at(e) == 41 && one_of(word, "int integer bool boolean float double real string array object unset binary") {
+        e + 1
+    } else {
+        0
+    }
+}
+
+// The end of a quoted string that starts at `p`, or past the end of the file.
+fn Lexer.php_string(l: Lexer, p: u64) -> u64 {
+    let q = l.at(p)
+    let e = p + 1
+    while e < l.src.len() {
+        let c = l.at(e)
+        if c == 92 {
+            e = e + 2
+        } else if c == q {
+            return e + 1
+        } else if q != 39 && c == 123 && l.at(e + 1) == 36 {
+            e = l.interpolation_end(e)
+        } else {
+            e = e + 1
+        }
+    }
+    l.src.len() + 1
+}
+
+// The end of `{$...}`, which may hold strings with quotes of their own.
+fn Lexer.interpolation_end(l: Lexer, p: u64) -> u64 {
+    let depth: u64 = 0
+    let e = p
+    while e < l.src.len() {
+        let c = l.at(e)
+        if c == 123 {
+            depth = depth + 1
+        } else if c == 125 {
+            depth = depth - 1
+            if depth == 0 { return e + 1 }
+        } else if c == 39 || c == 34 {
+            e = l.php_string(e)
+            continue
+        }
+        e = e + 1
+    }
+    l.src.len() + 1
+}
+
+// The end of a heredoc or nowdoc's closing label, past the end of the file if it is missing, or 0 if none starts at `p`.
+fn Lexer.heredoc_end(l: Lexer, p: u64) -> u64 {
+    let s = p + 3
+    while l.at(s) == 32 || l.at(s) == 9 { s = s + 1 }
+    let q = l.at(s)
+    if q == 39 || q == 34 { s = s + 1 }
+    let e = s
+    while is_ident(l.at(e)) { e = e + 1 }
+    if e == s { return 0 }
+    let n = e - s
+    while e < l.src.len() {
+        if l.at(e) == 10 {
+            let k = e + 1
+            while l.at(k) == 32 || l.at(k) == 9 { k = k + 1 }
+            let m: u64 = 0
+            while m < n && l.at(k + m) == l.at(s + m) { m = m + 1 }
+            if m == n && !is_ident(l.at(k + n)) { return k + n }
+        }
+        e = e + 1
+    }
+    l.src.len() + 1
+}
+
+// ---- JavaScript and CSS ----
+
+// Lexes a script or style. Leaves no trace and returns false if the code makes no sense.
+fn Lexer.embedded(mut l: Lexer, lang: Lang, stop: str, split: bool) -> bool {
+    let mark = l.toks.len()
+    let start = l.pos
+    l.host = lang
+    let ok = true
+    while ok {
+        l.space()
+        if l.done() { ok = false; break }
+        if l.has(l.pos, stop) { break }
+        if l.php_at(l.pos) {
+            l.php()
+        } else if lang == .Js {
+            ok = l.js_token(split)
+        } else {
+            ok = l.css_token()
+        }
+    }
+    l.host = .Html
+    if ok {
+        l.close_tag()
+        return true
+    }
+    l.toks.truncate(mark)
+    l.pos = start
+    l.nl = 0
+    l.sp = ""
+    l.out_ws = false
+    false
+}
+
+// A quoted string, in pieces if it holds PHP. False if the line ends first.
+fn Lexer.script_string(mut l: Lexer, lang: Lang, split: bool) -> bool {
+    let q = l.at(l.pos)
+    let e = l.pos + 1
+    let whole = split
+    while e < l.src.len() {
+        let c = l.at(e)
+        if l.php_at(e) {
+            whole = false
+            if e > l.pos { l.emit(.Opaque, lang, e) }
+            l.php()
+            e = l.pos
+        } else if c == 92 {
+            e = e + 2
+        } else if c == q {
+            l.emit(if whole { .Str } else { .Opaque }, lang, e + 1)
+            return true
+        } else if c == 10 && !(e == l.pos && l.toks[l.toks.len() - 1].kind == .PhpClose) {
+            return false
+        } else {
+            e = e + 1
+        }
+    }
+    false
+}
+
+fn Lexer.script_line_comment(mut l: Lexer) {
+    let whole = true
+    let e = l.pos
+    while e < l.src.len() && l.at(e) != 10 && !l.has(e, "</script") {
+        if l.php_at(e) {
+            whole = false
+            if e > l.pos { l.emit(.Opaque, .Js, e) }
+            l.php()
+            e = l.pos
+        } else {
+            e = e + 1
+        }
+    }
+    if whole { while e > l.pos && is_space(l.at(e - 1)) { e = e - 1 } }
+    if e > l.pos { l.emit(if whole { .LineComment } else { .Opaque }, .Js, e) }
+}
+
+fn Lexer.template(mut l: Lexer) -> bool {
+    // One entry per open template (96), `${` (36) or nested brace (123).
+    let open: Vec<u8> = [96u8]
+    let e = l.pos + 1
+    while e < l.src.len() {
+        if l.php_at(e) {
+            if e > l.pos { l.emit(.Opaque, .Js, e) }
+            l.php()
+            e = l.pos
+            continue
+        }
+        let c = l.at(e)
+        let top = open[open.len() - 1]
+        if c == 92 {
+            e = e + 2
+            continue
+        }
+        if top == 96 {
+            if c == 96 {
+                open.truncate(open.len() - 1)
+                if open.is_empty() {
+                    l.emit(.Opaque, .Js, e + 1)
+                    return true
+                }
+            } else if c == 36 && l.at(e + 1) == 123 {
+                open.push(36)
+                e = e + 1
+            }
+        } else if c == 96 || c == 123 {
+            open.push(c)
+        } else if c == 125 {
+            open.truncate(open.len() - 1)
+        } else if c == 39 || c == 34 {
+            let k = e + 1
+            while k < l.src.len() && l.at(k) != c && l.at(k) != 10 { k = if l.at(k) == 92 { k + 2 } else { k + 1 } }
+            e = k
+        }
+        e = e + 1
+    }
+    false
+}
+
+// The end of a regular expression at `p`, or 0 if the `/` there divides.
+fn Lexer.regex_end(l: Lexer, p: u64) -> u64 {
+    let n = l.toks.len()
+    let prev = l.toks[n - 1]
+    if prev.lang == .Js {
+        let value = match prev.kind {
+            .Ident => !one_of(prev.name, "return typeof case in of do else void delete throw new instanceof await yield"),
+            .Num | .Str | .Opaque => true,
+            .Op => one_of(prev.text, ") ] } ++ --"),
+            _ => false,
+        }
+        if value { return 0 }
+    } else if prev.kind == .PhpClose {
+        return 0
+    }
+    let class = false
+    let e = p + 1
+    while e < l.src.len() && l.at(e) != 10 {
+        let c = l.at(e)
+        if c == 92 { e = e + 2; continue }
+        if c == 91 { class = true }
+        if c == 93 { class = false }
+        if c == 47 && !class {
+            e = e + 1
+            while is_alpha(l.at(e)) { e = e + 1 }
+            return e
+        }
+        e = e + 1
+    }
+    0
+}
+
+fn Lexer.js_token(mut l: Lexer, split: bool) -> bool {
+    let p = l.pos
+    let c = l.at(p)
+    if (c == 47 && l.at(p + 1) == 47) || l.has(p, "<!--") {
+        l.script_line_comment()
+    } else if c == 47 && l.at(p + 1) == 42 {
+        l.pieces("*/", .BlockComment, .Js)
+    } else if c == 39 || c == 34 {
+        return l.script_string(.Js, split)
+    } else if c == 96 {
+        return l.template()
+    } else if is_digit(c) {
+        l.emit(.Num, .Js, l.number_end(p))
+    } else if is_ident(c) || c == 36 || c == 35 || c == 64 {
+        let e = p + 1
+        while is_ident(l.at(e)) || l.at(e) == 36 { e = e + 1 }
+        let name = l.src[p..e].clone()
+        l.emit_named(.Ident, .Js, e, move name)
+    } else {
+        if c == 47 {
+            let e = l.regex_end(p)
+            if e > 0 {
+                l.emit(.Opaque, .Js, e)
+                return true
+            }
+        }
+        if c == 92 { return false }
+        let n = if l.has(p, ">>>=") { 4 } else {
+            op_len(l.src, p, "=== !== **= ... <<= >>= >>> &&= ||= ??=",
+                "=> == != <= >= && || ?? ?. += -= *= /= %= &= |= ^= ++ -- << >> **")
+        }
+        l.emit(.Op, .Js, p + n)
+    }
+    true
+}
+
+fn Lexer.css_token(mut l: Lexer) -> bool {
+    let p = l.pos
+    let c = l.at(p)
+    if c == 47 && l.at(p + 1) == 42 {
+        l.pieces("*/", .BlockComment, .Css)
+        return true
+    }
+    if c == 39 || c == 34 { return l.script_string(.Css, false) }
+    if l.has(p, "url(") && l.at(p + 4) != 39 && l.at(p + 4) != 34 {
+        l.pieces(")", .Opaque, .Css)
+        return true
+    }
+    if css_delimiter(c) {
+        l.emit(.Op, .Css, p + 1)
+        return true
+    }
+    let e = p + 1
+    while e < l.src.len() && !is_space(l.at(e)) && !css_delimiter(l.at(e)) && l.at(e) != 39 && l.at(e) != 34 &&
+        !(l.at(e) == 47 && l.at(e + 1) == 42) && !(l.at(e) == 60) {
+        e = if l.at(e) == 92 { std.num.min(e + 2, l.src.len()) } else { e + 1 }
+    }
+    l.emit(.Ident, .Css, e)
+    true
+}
+
+// One of `{ } ; : , ( ) [ ]`.
+fn css_delimiter(c: u8) -> bool {
+    c == 123 || c == 125 || c == 59 || c == 58 || c == 44 || c == 40 || c == 41 || c == 91 || c == 93
+}

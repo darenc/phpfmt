@@ -1,0 +1,807 @@
+namespace phpfmt
+
+// Gives every line its indentation and writes the text out.
+//
+// Inside markup, a PHP tag stands where an HTML tag would, and a PHP block indents
+// what it holds like an HTML element does. Outside markup, PHP is indented by its
+// own blocks, and markup that starts there begins at the left margin.
+
+pub const LIMIT: i64 = 120
+pub const STEP: i64 = 4
+
+const BLOCK: str = "address article aside base blockquote body caption center col colgroup dd details dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hgroup hr html legend li link main menu meta nav ol optgroup option p script section style summary table tbody td template tfoot th thead title tr ul"
+const VOID: str = "area base br col embed hr img input link meta param source track wbr keygen frame"
+const BARRIER: str = "template td th caption table html"
+const P_ENDS: str = "address article aside blockquote details div dl fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr main menu nav ol p pre section table ul"
+
+pub fn is_block(name: str) -> bool { one_of(name, BLOCK) || name == "!" }
+
+struct Node { name: str, base: i64 }
+
+@derive(Copy, Eq)
+enum Scope { Code, Switch, List, Alt, AltSwitch }
+
+@derive(Copy, Eq)
+enum Flow { Once, Loop, Unknown }
+
+struct Frame {
+    scope: Scope,
+    // Indentation of the line that opened it, counted in PHP blocks only.
+    base: i64,
+    // The column where that line really starts.
+    column: i64 = 0,
+    // The next token starts a statement.
+    ended: bool = true,
+    headers: i64 = 0,
+    seen_case: bool = false,
+    // A switch whose cases stand in PHP tags of their own. PHP allows no output before the first
+    // case, not even spaces, so that one cannot be indented and the cases align with the switch.
+    flat: bool = false,
+    // List: a comma or `=>` came before; `=>` came in this element.
+    comma: bool = false,
+    arrow: bool = false,
+    questions: i64 = 0,
+    // `if`s without braces that an `else` can still belong to, by their number of headers.
+    ifs: Vec<i64>,
+    // The token that opened it, and whether its content can run more than once or from elsewhere.
+    open: u64 = 0,
+    flow: Flow = .Once,
+    // JavaScript: inside `var a = 1, b = 2`.
+    decl: bool = false,
+    // The HTML nesting when it opened, for the branches of an `if`.
+    html: Vec<Node>,
+}
+
+// One output line that is too long: its tokens and its indentation.
+@derive(Copy)
+pub struct Line { a: u64, b: u64, indent: i64 }
+
+pub struct Page {
+    out: std.bytes.Bytes,
+    longs: Vec<Line>,
+    // Columns where each token starts and ends.
+    from: Vec<i64>,
+    to: Vec<i64>,
+    in_tag: Vec<bool>,
+    col: i64 = 0,
+    first: u64 = 0,
+    // The token being written.
+    current: u64 = 0,
+    // Indentation of the current line, on each track.
+    html_line: i64 = 0,
+    php_line: i64 = 0,
+    // Added to PHP indentation to fit the markup around the tag.
+    shift: i64 = 0,
+    // The current line started with a PHP tag that has it to itself.
+    owned: bool = false,
+    actual: i64 = 0,
+    old_indent: i64 = 0,
+    tag: bool = false,
+    tag_base: i64 = 0,
+    nodes: Vec<Node>,
+    php: Vec<Frame>,
+    script: Vec<Frame>,
+    // Depth of PHP nesting before each PHP tag, and whether whitespace was written there.
+    depth: Vec<u64>,
+    spaced: Vec<bool>,
+}
+
+fn new_frame(scope: Scope, base: i64) -> Frame { Frame { scope, base, html: [], ifs: [] } }
+
+fn content(f: Frame) -> i64 {
+    if f.flat { return f.base + STEP }
+    if (f.scope == .Switch || f.scope == .AltSwitch) && f.seen_case { f.base + 2 * STEP } else { f.base + STEP }
+}
+
+pub fn width(s: str) -> i64 {
+    let n: i64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 128 || c >= 192 { n = n + 1 }
+    }
+    n
+}
+
+// Columns taken by leading whitespace, with a tab as four.
+fn indent_width(s: str) -> i64 {
+    let n: i64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == 32 { n = n + 1 } else if s.byte(i) == 9 { n = n + STEP } else { break }
+    }
+    n
+}
+
+pub fn starts_line(t: Tok) -> bool { !t.fixed && (t.nl > 0 || t.brk) }
+
+fn Page.write(mut p: Page, s: str) {
+    p.out.push_str(s)
+    let nl = NONE
+    for i in 0..s.len() {
+        if s.byte(i) != 10 { continue }
+        if nl == NONE {
+            p.col = p.col + width(s[0..i].clone())
+            p.split_line()
+        }
+        nl = i
+    }
+    if nl == NONE {
+        p.col = p.col + width(s)
+    } else {
+        p.col = width(s[nl + 1..s.len()].clone())
+    }
+}
+
+// Ends an output line inside the current token.
+fn Page.split_line(mut p: Page) {
+    if p.first == p.current { return }
+    if p.col > LIMIT { p.longs.push(Line { a: p.first, b: p.current + 1, indent: p.actual }) }
+    p.first = p.current
+}
+
+fn Page.pad(mut p: Page, n: i64) {
+    let k: i64 = 0
+    while k < n {
+        p.out.push_byte(32)
+        k = k + 1
+    }
+    p.col = p.col + std.num.max(n, 0)
+}
+
+fn Page.end_line(mut p: Page, next: u64) {
+    if p.col > LIMIT { p.longs.push(Line { a: p.first, b: next, indent: p.actual }) }
+    p.first = next
+}
+
+// Where markup goes now: inside the last tag, or the last PHP block if that opened later.
+fn Page.html_content(p: Page) -> i64 {
+    let n = p.nodes.len()
+    if n == 0 { return 0 }
+    let f = p.php[p.php.len() - 1]
+    if p.php.len() > 1 && f.scope != .List && f.html.len() == n { return f.column + content(f) - f.base }
+    p.nodes[n - 1].base + STEP
+}
+
+// The PHP block that the code at token `i` starts by closing, or NONE.
+fn Page.closing_block(p: Page, toks: Vec<Tok>, info: Vec<Info>, i: u64) -> u64 {
+    let k = p.php.len() - 1
+    let role = info[i].role
+    if role == .AltMid || role == .AltEnd {
+        while k > 0 && p.php[k].scope != .Alt && p.php[k].scope != .AltSwitch { k = k - 1 }
+    } else if role != .Close || toks[i].lang != .Php {
+        return NONE
+    } else {
+        // `});` goes back to the line that opened the last of them.
+        let j = i + 1
+        while k > 1 && j < toks.len() && info[j].role == .Close && toks[j].lang == .Php && !starts_line(toks[j]) {
+            k = k - 1
+            j = j + 1
+        }
+    }
+    if k == 0 { NONE } else { k }
+}
+
+// The node that `</name>` closes, or NONE.
+fn find_node(nodes: Vec<Node>, name: str) -> u64 {
+    let i = nodes.len()
+    while i > 0 {
+        i = i - 1
+        if nodes[i].name == name { return i }
+        let stop = if one_of(name, "table caption tr td th tbody thead tfoot") { "template table html" } else { BARRIER }
+        if one_of(nodes[i].name, stop) && !one_of(name, "html body") { return NONE }
+    }
+    NONE
+}
+
+// Opening `<li>` ends an open `<li>`, and so on.
+fn close_implied(mut nodes: Vec<Node>, name: str) {
+    while nodes.len() > 0 {
+        let top = nodes[nodes.len() - 1].name.clone()
+        let ends = match top {
+            "li" => name == "li",
+            "option" => one_of(name, "option optgroup"),
+            "optgroup" => name == "optgroup",
+            "dt" | "dd" => one_of(name, "dt dd"),
+            "td" | "th" => one_of(name, "td th tr tbody tfoot thead"),
+            "tr" => one_of(name, "tr tbody tfoot thead"),
+            "tbody" | "thead" | "tfoot" => one_of(name, "tbody tfoot thead"),
+            "p" => one_of(name, P_ENDS),
+            _ => false,
+        }
+        if !ends { return }
+        nodes.truncate(nodes.len() - 1)
+    }
+}
+
+// The next token that is not a comment, from `i` on.
+fn past_comments(toks: Vec<Tok>, i: u64) -> u64 {
+    let k = i
+    while k < toks.len() && is_comment(toks[k]) { k = k + 1 }
+    k
+}
+
+fn Page.is_script(p: Page, i: u64, toks: Vec<Tok>) -> bool { toks[i].lang == .Js || toks[i].lang == .Css }
+
+// Indentation of a line of code that starts at token `i`, on that code's own track.
+fn code_indent(frames: Vec<Frame>, toks: Vec<Tok>, info: Vec<Info>, start: u64) -> i64 {
+    let i = start
+    // `<?php` takes the place of the code after it on the same line.
+    if toks[i].kind == .PhpOpen || toks[i].kind == .PhpEcho {
+        i = i + 1
+        if i >= toks.len() || starts_line(toks[i]) || toks[i].kind == .PhpClose {
+            return content(frames[frames.len() - 1])
+        }
+    }
+    let k = frames.len() - 1
+    let lang = toks[i].lang
+    if toks[i].kind == .PhpClose || toks[i].lang == .Html { return content(frames[k]) }
+    let role = info[i].role
+    if role == .AltMid || role == .AltEnd {
+        while k > 0 && frames[k].scope != .Alt && frames[k].scope != .AltSwitch { k = k - 1 }
+        return if k == 0 { 0 } else { frames[k].base }
+    }
+    let j = i
+    let closed = false
+    let base: i64 = 0
+    while j < toks.len() && toks[j].lang == lang && info[j].role == .Close && k > 0 && (j == i || !starts_line(toks[j])) {
+        base = frames[k].base
+        k = k - 1
+        closed = true
+        j = j + 1
+    }
+    if closed { return base }
+    let f = frames[k]
+    let after = past_comments(toks, i)
+    let in_switch = f.scope == .Switch || f.scope == .AltSwitch
+    if in_switch && after < toks.len() && toks[after].lang == lang && info[after].role == .Case {
+        return if f.flat { f.base } else { f.base + STEP }
+    }
+    let word = word_at(toks, i)
+    let inner = content(f)
+    let p = if is_comment(toks[i]) { if after < toks.len() { info[after].prev } else { NONE } } else { info[i].prev }
+    let before = word_at(toks, p)
+    if lang == .Css {
+        if f.scope == .List || before.is_empty() && p == NONE || one_of(before, "; { }") || is_comment(toks[i]) { return inner }
+        let n = i
+        while n < toks.len() && !one_of(word_at(toks, n), "; { }") { n = n + 1 }
+        return if n < toks.len() && toks[n].text == "{" { inner } else { inner + STEP }
+    }
+    if f.scope == .List {
+        if one_of(word, "-> ?-> . ?.") || info[i].ternary || (word == ":" && f.questions > 0) || one_of(before, "=> =") {
+            return inner + STEP
+        }
+        let element = p == NONE || info[p].role == .OpenList || one_of(before, ", ;")
+        return if !element && f.comma && !is_comment(toks[i]) { inner + STEP } else { inner }
+    }
+    if lang == .Php {
+        if f.ended && f.ifs.len() > 0 && one_of(word, "else elseif") { return inner + f.ifs[f.ifs.len() - 1] * STEP }
+        if f.ended || p == NONE || word == "{" { return if f.headers > 0 && !f.ended { inner + (f.headers - 1) * STEP } else { inner + if one_of(word, "-> ?->") { STEP } else { 0 } } }
+        if info[p].header_end { return inner + f.headers * STEP }
+        return inner + (f.headers + 1) * STEP
+    }
+    if p == NONE || word == "{" { return inner }
+    let joined = info[p].header_end || one_of(before, "= + - * / % && || ?? ? & | ^ < > <= >= == === != !== => += -=") ||
+        one_of(word, ". ?. ? && || ?? + - * / % == === != !== =") || (word == ":" && f.questions > 0) ||
+        (before == "," && f.decl) || (before == ":" && f.questions > 0)
+    if joined { inner + STEP } else { inner }
+}
+
+// Whether every token from the PHP tag at `i` to the end of its line belongs to PHP that prints nothing.
+fn owns_line(toks: Vec<Tok>, i: u64) -> bool {
+    if toks[i].kind != .PhpOpen { return false }
+    let k = i + 1
+    if k < toks.len() && toks[k].nl > 0 { return true }
+    while k < toks.len() {
+        while k < toks.len() && toks[k].kind != .PhpClose { k = k + 1 }
+        k = k + 1
+        if k + 1 >= toks.len() || starts_line(toks[k]) { return true }
+        if toks[k].kind != .PhpOpen { return false }
+    }
+    true
+}
+
+// Whether whitespace beside token `i` never shows, because a block-level tag starts there.
+fn at_block(t: Tok) -> bool { (t.kind == .CloseTag && t.name == "select") || (t.kind == .TagOpen || t.kind == .CloseTag || t.kind == .Word) && is_block(t.name) }
+
+// Whether all output that can come right before the PHP tag at `i` ends in whitespace or a block-level
+// tag, so that whitespace here adds nothing.
+fn Page.safe_before(p: Page, toks: Vec<Tok>, info: Vec<Info>, i: u64) -> bool {
+    // Inside a loop, output from the end of its body can come before this too.
+    for f in p.php {
+        if f.flow == .Unknown { return false }
+        if f.flow != .Loop { continue }
+        let end = block_end(toks, info, f.open)
+        for k in i + 1..std.num.min(end + 1, toks.len()) {
+            if toks[k].kind != .PhpOpen { continue }
+            let t = toks[k - 1]
+            if t.kind == .PhpClose {
+                let e = k - 1
+                while e > 0 && toks[e].kind != .PhpOpen && toks[e].kind != .PhpEcho { e = e - 1 }
+                if toks[e].kind == .PhpEcho && !toks[k].out_ws { return false }
+            } else if !(starts_line(toks[k]) || !toks[k].sp.is_empty() || ((t.kind == .TagEnd || t.kind == .CloseTag) && is_block(t.name))) {
+                return false
+            }
+        }
+    }
+    let first = true
+    let k = i
+    while k > 0 {
+        // The nearest tag before `k` that prints nothing.
+        k = k - 1
+        while k > 0 && toks[k].kind != .PhpOpen && toks[k].kind != .PhpEcho { k = k - 1 }
+        if toks[k].kind == .PhpEcho {
+            if first { return false }
+            continue
+        }
+        if toks[k].kind != .PhpOpen { return true }
+        first = false
+        if k == 0 { return true }
+        let t = toks[k - 1]
+        if t.kind == .PhpClose {
+            if p.spaced[k] {
+                if p.depth[k] == 1 { return true }
+                continue
+            }
+            let e = k - 1
+            while e > 0 && toks[e].kind != .PhpOpen && toks[e].kind != .PhpEcho { e = e - 1 }
+            if toks[e].kind == .PhpEcho { return false }
+            continue
+        }
+        let ok = p.spaced[k] || ((t.kind == .TagEnd || t.kind == .CloseTag) && is_block(t.name))
+        if !ok { return false }
+        if p.depth[k] == 1 { return true }
+    }
+    true
+}
+
+pub fn layout(toks: Vec<Tok>, info: Vec<Info>) -> Page {
+    let n = toks.len()
+    let p = Page {
+        out: std.bytes.Bytes.new(), longs: [], nodes: [],
+        from: Vec.filled<i64>(n, 0), to: Vec.filled<i64>(n, 0), in_tag: Vec.filled<bool>(n, false),
+        depth: Vec.filled<u64>(n, 0), spaced: Vec.filled<bool>(n, false),
+        php: [new_frame(.Code, 0 - STEP)], script: [new_frame(.Code, 0 - STEP)],
+    }
+    for i in 0..n {
+        p.current = i
+        p.place(toks, info, i)
+        if i + 1 == n { break }
+        p.from[i] = p.col
+        p.in_tag[i] = p.tag
+        p.text(toks, info, i)
+        p.to[i] = p.col
+        p.step(toks, info, i)
+    }
+    p.end_line(n)
+    p
+}
+
+// Writes the whitespace before token `i`.
+fn Page.place(mut p: Page, toks: Vec<Tok>, info: Vec<Info>, i: u64) {
+    let t = toks[i]
+    let open = t.kind == .PhpOpen || t.kind == .PhpEcho
+    p.depth[i] = p.php.len()
+    if i + 1 == toks.len() {
+        // End of file: add no output, and keep at most one blank line.
+        let in_php = i > 0 && toks[i - 1].lang == .Php && toks[i - 1].kind != .PhpClose
+        if t.nl > 0 || in_php { p.out.push_str("\n") }
+        if t.nl == 0 && !in_php { p.out.push_str(t.sp) }
+        if i > 0 && toks[i - 1].kind == .PhpClose && t.out_ws && t.nl > 0 { p.out.push_str("\n") }
+        return
+    }
+    if t.fixed {
+        if t.nl > 0 { p.end_line(i) }
+        p.write(t.sp)
+        if open { p.enter_tag(toks, info, i) }
+        return
+    }
+    if t.kind == .TagOpen { close_implied(mut p.nodes, t.name) }
+    if i == 0 {
+        // Whitespace before the first token would be sent before any header: keep it as it is.
+        if t.nl > 0 { p.out.push_str("\n") }
+        p.write(t.sp)
+        if open { p.enter_tag(toks, info, i) }
+        return
+    }
+    if !starts_line(t) {
+        let gap = t.sp.clone()
+        // HTML after PHP on the same line starts from its own track.
+        if t.lang == .Html && toks[i - 1].kind == .PhpClose && p.owned && !p.tag { p.html_line = p.html_content() }
+        p.write(gap)
+        p.spaced[i] = gap.len() > 0
+        if open { p.enter_tag(toks, info, i) }
+        return
+    }
+    let want: i64 = 0
+    let movable = true
+    if t.lang == .Php && !open {
+        p.php_line = code_indent(p.php, toks, info, i)
+        let k = p.closing_block(toks, info, i)
+        if k != NONE { p.shift = p.php[k].column - p.php[k].base }
+        want = p.php_line + p.shift
+    } else if open && !p.tag && owns_line(toks, i) {
+        p.php_line = code_indent(p.php, toks, info, i)
+        p.owned = true
+        let k = if starts_line(toks[i + 1]) { NONE } else { p.closing_block(toks, info, i + 1) }
+        want = if k != NONE { p.php[k].column } else if t.host != .Html { content(p.script[p.script.len() - 1]) }
+            else if p.nodes.is_empty() { p.php_line } else { p.tag_column(toks, info, i) }
+        p.shift = want - p.php_line
+        p.html_line = want
+    } else {
+        p.owned = false
+        want = p.host_indent(toks, info, i)
+        p.html_line = want
+    }
+    want = std.num.max(want, 0)
+    let top = p.php.len() - 1
+    if open && p.php[top].flat && !p.php[top].seen_case && !t.out_ws {
+        want = 0
+        movable = false
+    }
+    let blank = t.nl > 1
+    let after_tag = toks[i - 1].kind == .PhpClose
+    if after_tag && !blank && movable {
+        // `?>` swallows the newline, so the indentation is all the whitespace that is printed. Never add
+        // whitespace where there was none, or drop all there was, if that could show.
+        let script = toks[i - 1].host != .Html
+        if t.out_ws {
+            let free = at_block(t) || (script && t.lang != .Php)
+            if want == 0 && !free && !p.safe_before(toks, info, i) { blank = true }
+        } else if !at_block(t) && t.kind != .TagEnd && !(script && t.kind != .PhpEcho) && (p.tag || !p.safe_before(toks, info, i)) {
+            want = 0
+        }
+    }
+    p.end_line(i)
+    p.out.push_str(if blank { "\n\n" } else { "\n" })
+    p.col = 0
+    p.pad(want)
+    p.actual = want
+    p.spaced[i] = want > 0 || blank || !after_tag
+    if t.nl > 0 { p.old_indent = indent_width(t.sp) }
+    if open && !p.owned { p.enter_tag(toks, info, i) }
+}
+
+// Starts a PHP tag that goes with the HTML around it.
+fn Page.enter_tag(mut p: Page, toks: Vec<Tok>, info: Vec<Info>, i: u64) {
+    p.php_line = code_indent(p.php, toks, info, i)
+    p.shift = p.html_line - p.php_line
+}
+
+// The column of a PHP tag inside markup.
+fn Page.tag_column(p: Page, toks: Vec<Tok>, info: Vec<Info>, i: u64) -> i64 {
+    let f = p.php[p.php.len() - 1]
+    // `case` goes with its switch, not with the case before it.
+    if i + 1 < toks.len() && info[i + 1].role == .Case && !starts_line(toks[i + 1]) && f.scope != .List && f.html.len() <= p.nodes.len() {
+        return f.column + if f.flat { 0 } else { STEP }
+    }
+    p.html_content()
+}
+
+fn Page.host_indent(p: Page, toks: Vec<Tok>, info: Vec<Info>, i: u64) -> i64 {
+    let t = toks[i]
+    if p.tag { return if t.kind == .TagEnd { p.tag_base } else { p.tag_base + STEP } }
+    if t.host != .Html {
+        return if t.lang == .Php { content(p.script[p.script.len() - 1]) } else { code_indent(p.script, toks, info, i) }
+    }
+    if t.kind != .CloseTag { return p.html_content() }
+    // Go back to the line that opened the last of the closing tags here.
+    let k = i
+    let limit = p.nodes.len()
+    let base = NONE
+    while k < toks.len() && toks[k].kind == .CloseTag && (k == i || (!starts_line(toks[k]) && toks[k].sp.is_empty())) {
+        let m = find_node(p.nodes, toks[k].name)
+        while m != NONE && m >= limit {
+            // Already closed by an earlier tag on this line: look further out.
+            let q = m
+            m = NONE
+            while q > 0 {
+                q = q - 1
+                if q < limit && p.nodes[q].name == toks[k].name { m = q; break }
+            }
+        }
+        if m != NONE {
+            limit = m
+            base = m
+        }
+        k = k + 1
+    }
+    if base == NONE { p.html_content() } else { p.nodes[base].base }
+}
+
+// Writes token `i` itself.
+fn Page.text(mut p: Page, toks: Vec<Tok>, info: Vec<Info>, i: u64) {
+    let t = toks[i]
+    let own = starts_line(t) || i == 0
+    if t.fixed { p.write(t.text); return }
+    if t.kind == .LineComment && own {
+        let k: u64 = if t.text.byte(0) == 47 { 2 } else if t.text.byte(0) == 35 { 1 } else { 0 }
+        while k < t.text.len() && !(k > 0 && is_alpha(t.text.byte(k))) && (t.text.byte(k) == 47 || is_space(t.text.byte(k))) { k = k + 1 }
+        if k > 0 {
+            let lead = t.text[0..k].clone()
+            p.fill(t.text, lead)
+            return
+        }
+    } else if t.kind == .Comment || t.kind == .BlockComment {
+        p.comment(t, own)
+        return
+    }
+    p.write(t.text)
+}
+
+// Writes one line of text, continued on further lines that start with `lead` if it is too long.
+fn Page.fill(mut p: Page, s: str, lead: str) {
+    let column = p.actual
+    let start: u64 = 0
+    let skip = lead.len()
+    while true {
+        let rest = s[start..s.len()].clone()
+        if p.col + width(rest) <= LIMIT { break }
+        let used = p.col
+        let cut = NONE
+        let k = start
+        let seen = false
+        while k < s.len() {
+            let c = s.byte(k)
+            // A `*/` or `-->` stays with the word before it.
+            if c == 32 && seen && k >= skip && !is_closer(s[k..s.len()].trim()) {
+                if used <= LIMIT || cut == NONE { cut = k }
+                if used > LIMIT { break }
+            }
+            if c != 32 && k >= skip { seen = true }
+            if c < 128 || c >= 192 { used = used + 1 }
+            k = k + 1
+        }
+        if cut == NONE { break }
+        let piece = s[start..cut].clone()
+        p.write(piece)
+        start = cut
+        while start < s.len() && s.byte(start) == 32 { start = start + 1 }
+        if start >= s.len() { return }
+        p.split_line()
+        p.out.push_str("\n")
+        p.col = 0
+        p.pad(column)
+        p.write(lead)
+    }
+    let rest = s[start..s.len()].clone()
+    p.write(rest)
+}
+
+fn is_closer(s: str) -> bool { s == "*/" || s == "-->" }
+
+// Writes a comment, moving its later lines along with the first.
+fn Page.comment(mut p: Page, t: Tok, own: bool) {
+    let lines = t.text.split("\n")
+    let start = p.actual
+    // In JavaScript a comment with a newline in it can end a statement.
+    let wrap = !t.text.starts_with("<!--[") && (t.lang != .Js || own || lines.len() > 1)
+    let stars = lines.len() > 1
+    let low = NONE.to_i64()
+    for k in 1..lines.len() {
+        let body = lines[k].trim()
+        if body.is_empty() { continue }
+        if !body.starts_with("*") { stars = false }
+        if !is_closer(body) { low = std.num.min(low, indent_width(lines[k])) }
+    }
+    if lines.len() == 1 { stars = t.text.starts_with("/**") }
+    let deep = if t.kind == .Comment { STEP } else { 3 }
+    let move_by = if own {
+        start + std.num.clamp(low - p.old_indent, 0, STEP) - low
+    } else {
+        start - p.old_indent
+    }
+    for k in 0..lines.len() {
+        let raw = lines[k]
+        let line = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        if k == 0 {
+            p.actual = start + if stars { 1 } else { deep }
+            if wrap { p.fill(line, if stars { "* " } else { "" }) } else { p.write(line) }
+            continue
+        }
+        let body = line.trim()
+        p.split_line()
+        p.out.push_str("\n")
+        p.col = 0
+        if body.is_empty() { continue }
+        let indent = if stars { start + 1 } else if own && is_closer(body) { start } else {
+            std.num.max(indent_width(line) + move_by, 0)
+        }
+        p.pad(indent)
+        p.actual = indent
+        if wrap { p.fill(body, if stars { "* " } else { "" }) } else { p.write(body) }
+    }
+    p.actual = start
+}
+
+// Updates the nesting after token `i`.
+fn Page.step(mut p: Page, toks: Vec<Tok>, info: Vec<Info>, i: u64) {
+    let t = toks[i]
+    if t.kind == .PhpClose {
+        let k = p.php.len() - 1
+        if p.php[k].scope != .List {
+            p.php[k].ended = true
+            p.php[k].headers = 0
+        }
+        return
+    }
+    if is_code(t) {
+        if t.lang == .Php {
+            let line = p.php_line
+            p.advance(toks, info, i, line)
+        } else {
+            step_script(mut p.script, toks, info, i, p.html_line)
+        }
+        return
+    }
+    if t.kind == .TagOpen {
+        p.tag = true
+        p.tag_base = p.html_line
+    } else if t.kind == .TagEnd {
+        p.tag = false
+        p.html_line = p.tag_base
+        if t.text == ">" && !t.name.is_empty() && !one_of(t.name, VOID) {
+            p.nodes.push(Node { name: t.name.clone(), base: p.tag_base })
+        }
+        if t.name == "script" || t.name == "style" {
+            p.script.clear()
+            p.script.push(new_frame(.Code, p.tag_base))
+        }
+    } else if t.kind == .CloseTag {
+        let m = find_node(p.nodes, t.name)
+        if m != NONE { p.nodes.truncate(m) }
+    }
+}
+
+fn mark_comma(mut f: Frame, word: str) {
+    if word == "," {
+        f.comma = true
+        f.arrow = false
+        f.questions = 0
+    } else if word == "=>" {
+        f.arrow = true
+        f.comma = true
+    }
+}
+
+// How often the block that opens at `i` can run.
+fn flow_of(toks: Vec<Tok>, info: Vec<Info>, i: u64) -> Flow {
+    let p = info[i].prev
+    if p == NONE { return .Once }
+    let word = word_at(toks, p)
+    if word == ")" && info[p].mate != NONE { word = word_at(toks, info[info[p].mate].prev) }
+    if one_of(word, "if elseif else switch try finally ;") { return .Once }
+    if one_of(word, "for foreach while do") { return .Loop }
+    .Unknown
+}
+
+// The last token of the block that opens at `i`.
+fn block_end(toks: Vec<Tok>, info: Vec<Info>, i: u64) -> u64 {
+    if info[i].mate != NONE { return info[i].mate }
+    let depth: i64 = 0
+    for k in i..toks.len() {
+        let role = info[k].role
+        if role == .AltOpen || role == .AltSwitch { depth = depth + 1 }
+        if role == .AltMid || role == .AltEnd {
+            depth = depth - 1
+            if depth <= 0 { return k }
+        }
+    }
+    toks.len()
+}
+
+// PHP nesting.
+fn Page.advance(mut p: Page, toks: Vec<Tok>, info: Vec<Info>, i: u64, line: i64) {
+    let role = info[i].role
+    let k = p.php.len() - 1
+    let word = word_at(toks, i)
+    match role {
+        .OpenCode | .OpenSwitch | .OpenList | .AltOpen | .AltSwitch => {
+            if role == .AltOpen || role == .AltSwitch {
+                p.php[k].ended = true
+                p.php[k].headers = 0
+            } else {
+                p.php[k].ended = false
+            }
+            let scope: Scope = match role {
+                .OpenCode => .Code, .OpenSwitch => .Switch, .AltOpen => .Alt, .AltSwitch => .AltSwitch, _ => .List,
+            }
+            let f = new_frame(scope, line)
+            f.open = i
+            f.column = line + p.shift
+            f.flat = (scope == .Switch || scope == .AltSwitch) && i + 1 < toks.len() && toks[i + 1].kind == .PhpClose
+            if scope != .List {
+                f.html = p.nodes.clone()
+                f.flow = flow_of(toks, info, i)
+            }
+            p.php.push(move f)
+        },
+        .Close => {
+            if k == 0 { return }
+            let f = p.php.pop() ?? new_frame(.Code, 0)
+            let up = k - 1
+            if f.scope != .List {
+                let next = word_at(toks, next_php(toks, i))
+                if next == "else" || next == "elseif" { p.nodes = f.html.clone() }
+                p.php[up].ended = true
+                p.php[up].headers = 0
+                p.php[up].questions = 0
+            } else {
+                let o = info[i].mate
+                p.php[up].ended = o != NONE && toks[o].text == "#["
+                if info[i].header_end { p.php[up].headers = p.php[up].headers + 1 }
+            }
+        },
+        .AltMid | .AltEnd => {
+            let m = k
+            while m > 0 && p.php[m].scope != .Alt && p.php[m].scope != .AltSwitch { m = m - 1 }
+            if m == 0 { return }
+            if role == .AltMid { p.nodes = p.php[m].html.clone() }
+            p.php.truncate(m)
+            p.php[m - 1].ended = false
+        },
+        _ => {
+            if p.php[k].scope == .List {
+                mark_comma(mut p.php[k], word)
+                if info[i].ternary { p.php[k].questions = p.php[k].questions + 1 }
+                return
+            }
+            if role == .Case && (p.php[k].scope == .Switch || p.php[k].scope == .AltSwitch) {
+                if p.php[k].seen_case { p.nodes = p.php[k].html.clone() }
+                p.php[k].seen_case = true
+            }
+            if word == ";" || (word == ":" && p.php[k].questions == 0) {
+                p.php[k].ended = true
+                p.php[k].headers = 0
+                p.php[k].questions = 0
+                return
+            }
+            if toks[i].kind == .Ident && one_of(word, "else elseif") && p.php[k].ifs.len() > 0 {
+                p.php[k].headers = p.php[k].ifs.pop() ?? 0
+            } else if p.php[k].ended {
+                p.php[k].ifs.clear()
+            }
+            if toks[i].kind == .Ident && one_of(word, "if elseif") {
+                let h = p.php[k].headers
+                p.php[k].ifs.push(h)
+            }
+            if word == ":" { p.php[k].questions = p.php[k].questions - 1 }
+            if info[i].ternary { p.php[k].questions = p.php[k].questions + 1 }
+            if info[i].header_end { p.php[k].headers = p.php[k].headers + 1 }
+            p.php[k].ended = false
+        },
+    }
+}
+
+// The next PHP code after `i`, looking past the end of the tag but not past HTML.
+fn next_php(toks: Vec<Tok>, i: u64) -> u64 {
+    let k = i + 1
+    while k < toks.len() && (is_comment(toks[k]) || toks[k].kind == .PhpClose || toks[k].kind == .PhpOpen) { k = k + 1 }
+    k
+}
+
+// JavaScript and CSS nesting.
+fn step_script(mut frames: Vec<Frame>, toks: Vec<Tok>, info: Vec<Info>, i: u64, line: i64) {
+    let k = frames.len() - 1
+    let word = word_at(toks, i)
+    match info[i].role {
+        .OpenCode | .OpenSwitch | .OpenList => {
+            let scope: Scope = if info[i].role == .OpenCode { .Code } else if info[i].role == .OpenSwitch { .Switch } else { .List }
+            frames[k].ended = false
+            frames.push(new_frame(scope, line))
+        },
+        .Close => {
+            if k == 0 { return }
+            frames.truncate(k)
+            if word == "}" { frames[k - 1].ended = true }
+        },
+        _ => {
+            mark_comma(mut frames[k], word)
+            if info[i].role == .Case { frames[k].seen_case = true }
+            if frames[k].ended { frames[k].decl = one_of(word, "var let const") }
+            if one_of(word, "var let const") { frames[k].decl = true }
+            if info[i].ternary { frames[k].questions = frames[k].questions + 1 }
+            if word == ":" && frames[k].questions > 0 { frames[k].questions = frames[k].questions - 1 }
+            frames[k].ended = word == ";"
+            if word == ";" { frames[k].questions = 0 }
+        },
+    }
+}
