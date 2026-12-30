@@ -73,5 +73,5 @@ phpfmt < FILE            format standard input
 | `phpfmt_tests.blood` | Tests |
 | `vscode/` | The VS Code extension, its packaging script and its tests |
 
-Run `blood check`, `blood test` and `blood lint` after a change. In `vscode/`, `npm run package` builds the
-extension with the current formatter, and `npm test` tries it in a temporary VS Code profile. Both need Windows.
+Run `blood check`, `blood test` and `blood lint` after a change. In `vscode/`, `bun run package` builds the
+extension with the current formatter, and `bun run test` tries it in a temporary VS Code profile. Both need Windows.

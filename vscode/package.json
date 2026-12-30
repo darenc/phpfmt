@@ -57,7 +57,7 @@
     ]
   },
   "scripts": {
-    "package": "node package.js",
-    "test": "node test/run.js"
+    "package": "bun package.js",
+    "test": "bun test/run.js"
   }
 }

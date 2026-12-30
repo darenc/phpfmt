@@ -19,5 +19,5 @@ another copy of the program.
 
 ## Build
 
-`npm run package` builds the formatter and writes `phpfmt-blood.vsix`. `npm test` installs that file in a
+`bun run package` builds the formatter and writes `phpfmt-blood.vsix`. `bun run test` installs that file in a
 temporary VS Code profile and tries it there.
